@@ -1,0 +1,30 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { BrowserRouter, Routes, Route, NavLink } from "react-router-dom";
+import Reports from "./pages/Reports.jsx";
+import Dashboards from "./pages/Dashboards.jsx";
+import './styles.css';
+
+function Nav() {
+  return (
+    <nav className="topnav">
+      <NavLink to="/reports">Reports</NavLink>
+      <NavLink to="/dashboards">Dashboards</NavLink>
+    </nav>
+  );
+}
+
+function App() {
+  return (
+      <BrowserRouter>
+        <Nav />
+        <Routes>
+          <Route path="/" element={<Reports />} />
+          <Route path="/reports" element={<Reports />} />
+          <Route path="/dashboards" element={<Dashboards />} />
+        </Routes>
+      </BrowserRouter>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
