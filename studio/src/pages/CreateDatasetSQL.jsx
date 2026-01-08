@@ -1,0 +1,237 @@
+import { useState } from 'react'
+import { SQLEditor } from '../components/SQLEditor'
+import { ParameterDetector } from '../components/ParameterDetector'
+
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:4000'
+
+const SAMPLE_SQL = `SELECT 
+  DocDate,
+  DocNum,
+  CardName,
+  BranchCode,
+  DocTotal
+FROM rpt.SalesRegister
+WHERE DocDate >= @FromDate
+  AND DocDate <= @ToDate
+  AND BranchCode = @Branch
+ORDER BY DocDate DESC`
+
+export default function CreateDatasetSQL() {
+    const [sqlText, setSqlText] = useState(SAMPLE_SQL)
+    const [name, setName] = useState('')
+    const [description, setDescription] = useState('')
+    const [parameters, setParameters] = useState([])
+    const [validationResult, setValidationResult] = useState(null)
+    const [loading, setLoading] = useState(false)
+    const [error, setError] = useState(null)
+
+    const handleDetectParameters = async () => {
+        setLoading(true)
+        setError(null)
+        setValidationResult(null)
+
+        try {
+            const response = await fetch(`${API_BASE}/api/datasets/sql/validate`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-user-roles': 'Admin,Developer'
+                },
+                body: JSON.stringify({ sqlText })
+            })
+
+            const data = await response.json()
+
+            if (response.ok && data.valid) {
+                setParameters(data.parameters || [])
+                setValidationResult({ valid: true, message: data.message })
+            } else {
+                setError(data.error || 'Validation failed')
+                setValidationResult({ valid: false, error: data.error })
+            }
+        } catch (err) {
+            setError('Failed to validate SQL: ' + err.message)
+        } finally {
+            setLoading(false)
+        }
+    }
+
+    const handleSave = async () => {
+        if (!name.trim()) {
+            alert('Please enter a dataset name')
+            return
+        }
+
+        if (!sqlText.trim()) {
+            alert('Please enter SQL query')
+            return
+        }
+
+        setLoading(true)
+        setError(null)
+
+        try {
+            const response = await fetch(`${API_BASE}/api/datasets/sql`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-user-roles': 'Admin,Developer'
+                },
+                body: JSON.stringify({
+                    name,
+                    description,
+                    sqlText,
+                    parameters
+                })
+            })
+
+            const data = await response.json()
+
+            if (response.ok) {
+                alert('✅ SQL Dataset created successfully!')
+                // Reset form
+                setName('')
+                setDescription('')
+                setSqlText(SAMPLE_SQL)
+                setParameters([])
+                setValidationResult(null)
+            } else {
+                setError(data.error || 'Failed to create dataset')
+                alert('Error: ' + (data.error || 'Failed to create dataset'))
+            }
+        } catch (err) {
+            setError('Failed to save dataset: ' + err.message)
+            alert('Error: ' + err.message)
+        } finally {
+            setLoading(false)
+        }
+    }
+
+    return (
+        <div className="container mx-auto p-6 max-w-6xl">
+            <div className="mb-6">
+                <h1 className="text-2xl font-bold mb-2">📝 Create SQL Dataset</h1>
+                <p className="text-gray-600">
+                    Create a reusable dataset by pasting custom SQL queries with parameters.
+                </p>
+            </div>
+
+            {/* SQL Editor */}
+            <div className="bg-white rounded-lg shadow-md p-6 mb-6">
+                <div className="flex justify-between items-center mb-3">
+                    <label className="block text-sm font-medium text-gray-700">
+                        SQL Query <span className="text-red-500">*</span>
+                    </label>
+                    <button
+                        onClick={handleDetectParameters}
+                        disabled={loading || !sqlText.trim()}
+                        className="bg-purple-600 text-white px-4 py-2 rounded hover:bg-purple-700 disabled:bg-gray-300 disabled:cursor-not-allowed flex items-center gap-2"
+                    >
+                        {loading ? '⏳ Validating...' : '🔍 Detect Parameters'}
+                    </button>
+                </div>
+
+                <SQLEditor
+                    value={sqlText}
+                    onChange={setSqlText}
+                    height="400px"
+                />
+
+                <div className="mt-3 text-xs text-gray-500 space-y-1">
+                    <p>💡 Use <code className="bg-gray-200 px-1 rounded">@ParameterName</code> syntax for parameters (e.g., @FromDate, @Branch)</p>
+                    <p>✓ Only SELECT statements allowed | ✓ Must use rpt.* or vw.* schema</p>
+                </div>
+
+                {/* Validation Result */}
+                {validationResult && (
+                    <div className={`mt-3 p-3 rounded ${validationResult.valid
+                            ? 'bg-green-50 border border-green-200 text-green-700'
+                            : 'bg-red-50 border border-red-200 text-red-700'
+                        }`}>
+                        {validationResult.valid ? (
+                            <p>✅ {validationResult.message}</p>
+                        ) : (
+                            <p>❌ {validationResult.error}</p>
+                        )}
+                    </div>
+                )}
+
+                {error && (
+                    <div className="mt-3 p-3 bg-red-50 border border-red-200 text-red-700 rounded">
+                        ❌ {error}
+                    </div>
+                )}
+            </div>
+
+            {/* Parameter Table */}
+            {parameters.length > 0 && (
+                <div className="bg-white rounded-lg shadow-md p-6 mb-6">
+                    <ParameterDetector
+                        parameters={parameters}
+                        onParametersChange={setParameters}
+                    />
+                </div>
+            )}
+
+            {/* Dataset Metadata */}
+            <div className="bg-white rounded-lg shadow-md p-6 mb-6">
+                <h2 className="text-lg font-semibold mb-4">Dataset Information</h2>
+
+                <div className="grid grid-cols-1 gap-4">
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">
+                            Dataset Name <span className="text-red-500">*</span>
+                        </label>
+                        <input
+                            type="text"
+                            value={name}
+                            onChange={e => setName(e.target.value)}
+                            placeholder="e.g., Custom Sales Analysis"
+                            className="w-full px-3 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-purple-500"
+                        />
+                    </div>
+
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">
+                            Description (optional)
+                        </label>
+                        <textarea
+                            value={description}
+                            onChange={e => setDescription(e.target.value)}
+                            placeholder="Brief description of this dataset and its purpose..."
+                            rows="3"
+                            className="w-full px-3 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-purple-500"
+                        />
+                    </div>
+                </div>
+            </div>
+
+            {/* Actions */}
+            <div className="flex gap-3 justify-end">
+                <button
+                    onClick={() => {
+                        if (confirm('Clear all data and start over?')) {
+                            setName('')
+                            setDescription('')
+                            setSqlText(SAMPLE_SQL)
+                            setParameters([])
+                            setValidationResult(null)
+                            setError(null)
+                        }
+                    }}
+                    className="px-6 py-2 border border-gray-300 rounded hover:bg-gray-50"
+                >
+                    Clear
+                </button>
+
+                <button
+                    onClick={handleSave}
+                    disabled={loading || !name.trim() || !sqlText.trim()}
+                    className="bg-green-600 text-white px-6 py-2 rounded hover:bg-green-700 disabled:bg-gray-300 disabled:cursor-not-allowed flex items-center gap-2"
+                >
+                    {loading ? '⏳ Saving...' : '💾 Save Dataset'}
+                </button>
+            </div>
+        </div>
+    )
+}
