@@ -54,9 +54,19 @@ function getUserId(userRoles) {
   return "default_user";
 }
 
+
+
 // Mount Phase 2B routes (JSON-file-based persistence for demo)
 import phase2b from './phase2b_routes.mjs';
 app.use(phase2b);
+
+// Mount Folder routes (Phase 3 Sprint D Part 2)
+import folderRoutes from './folder_routes.mjs';
+app.use(folderRoutes);
+
+// Mount SQL Dataset routes (Phase 3 Sprint A)
+import sqlDatasetRoutes from './sql_dataset_routes.mjs';
+app.use(sqlDatasetRoutes);
 
 // Datasets with role-based filtering
 app.get("/api/datasets", (req, res) => {
