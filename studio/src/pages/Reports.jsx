@@ -222,12 +222,12 @@ export default function Reports() {
           <h1 className="text-2xl font-bold mb-4">📊 Reports</h1>
 
           {/* Breadcrumb */}
-          {selected FolderId && (
-          <nav className="text-sm text-gray-600 mb-4">
-            <a onClick={() => setSelectedFolderId(null)} className="hover:underline cursor-pointer">🏠 All Reports</a>
-            <span className="mx-2">›</span>
-            <span>Current Folder</span>
-          </nav>
+          {selectedFolderId && (
+            <nav className="text-sm text-gray-600 mb-4">
+              <a onClick={() => setSelectedFolderId(null)} className="hover:underline cursor-pointer">🏠 All Reports</a>
+              <span className="mx-2">›</span>
+              <span>Current Folder</span>
+            </nav>
           )}
 
           {/* Report Generator */}
