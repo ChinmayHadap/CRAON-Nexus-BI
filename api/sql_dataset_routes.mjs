@@ -208,6 +208,45 @@ router.delete('/api/datasets/sql/:id', requireAdminOrDeveloper, (req, res) => {
     }
 })
 
+// POST /api/datasets/sql/preview-adhoc - Preview SQL execution without saving
+router.post('/api/datasets/sql/preview-adhoc', requireAdminOrDeveloper, async (req, res) => {
+    try {
+        const { sqlText, parameters } = req.body || {}
+
+        if (!sqlText) {
+            return res.status(400).json({ error: 'sqlText is required' })
+        }
+
+        // Validate SQL schema/safety
+        const validation = validateSQL(sqlText)
+        if (!validation.valid) {
+            return res.status(400).json({ error: validation.error })
+        }
+
+        // Prepare parameter values from defaults
+        const paramValues = {}
+        if (parameters && Array.isArray(parameters)) {
+            parameters.forEach(p => {
+                paramValues[p.name] = p.defaultValue
+            })
+        }
+
+        // Substitute parameters
+        const executableSQL = substituteParameters(sqlText, paramValues)
+
+        // Execution logic (mock for now, similar to ID-based preview)
+        res.json({
+            success: true,
+            executableSQL,
+            message: 'Ad-hoc preview generated. In production, this would execute the query.',
+            rows: [], // Mock empty result for now
+            columns: []
+        })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
 // POST /api/datasets/sql/:id/preview - Preview SQL execution with parameters
 router.post('/api/datasets/sql/:id/preview', requireAdminOrDeveloper, async (req, res) => {
     try {
