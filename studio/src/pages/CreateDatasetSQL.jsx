@@ -213,12 +213,38 @@ export default function CreateDatasetSQL() {
                 <div className="bg-white rounded-lg shadow-md p-6 mb-6">
                     <h3 className="font-semibold mb-3">Preview Results</h3>
                     <div className="bg-gray-50 p-4 rounded border border-gray-200">
-                        <div className="mb-2 text-sm text-gray-600 font-mono break-all">
+                        <div className="mb-2 text-sm text-gray-600 font-mono break-all bg-gray-100 p-2 rounded">
                             {previewData.executableSQL}
                         </div>
-                        {previewData.rows && previewData.rows.length === 0 && (
+
+                        {previewData.rows && previewData.rows.length > 0 ? (
+                            <div className="overflow-x-auto mt-4">
+                                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                                    <thead className="bg-gray-50">
+                                        <tr>
+                                            {previewData.columns.map(col => (
+                                                <th key={col} className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                    {col}
+                                                </th>
+                                            ))}
+                                        </tr>
+                                    </thead>
+                                    <tbody className="bg-white divide-y divide-gray-200">
+                                        {previewData.rows.map((row, i) => (
+                                            <tr key={i}>
+                                                {previewData.columns.map(col => (
+                                                    <td key={col} className="px-3 py-2 whitespace-nowrap text-gray-900">
+                                                        {row[col] !== null ? String(row[col]) : <span className="text-gray-400">NULL</span>}
+                                                    </td>
+                                                ))}
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        ) : (
                             <p className="text-sm text-gray-500 italic mt-2">
-                                (No rows returned or database execution mocked)
+                                (No rows returned)
                             </p>
                         )}
                     </div>

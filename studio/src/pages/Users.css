@@ -1,0 +1,163 @@
+.users-page {
+    padding: 2rem;
+    max-width: 1200px;
+    margin: 0 auto;
+}
+
+.users-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 2rem;
+}
+
+.users-header h1 {
+    margin: 0;
+    font-size: 1.75rem;
+    color: #1F2937;
+}
+
+.users-filters {
+    display: flex;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+}
+
+.search-input {
+    flex: 1;
+    padding: 0.75rem 1rem;
+    border: 2px solid #E5E7EB;
+    border-radius: 8px;
+    font-size: 1rem;
+}
+
+.search-input:focus {
+    outline: none;
+    border-color: #7C3AED;
+}
+
+.role-filter {
+    padding: 0.75rem 1rem;
+    border: 2px solid #E5E7EB;
+    border-radius: 8px;
+    font-size: 1rem;
+    min-width: 150px;
+}
+
+.users-table {
+    background: white;
+    border-radius: 12px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+    overflow: hidden;
+}
+
+.table-header {
+    display: grid;
+    grid-template-columns: 2fr 3fr 1.5fr 1fr 2fr;
+    padding: 1rem 1.5rem;
+    background: #F9FAFB;
+    font-weight: 600;
+    color: #374151;
+    border-bottom: 2px solid #E5E7EB;
+}
+
+.user-row {
+    display: grid;
+    grid-template-columns: 2fr 3fr 1.5fr 1fr 2fr;
+    padding: 1rem 1.5rem;
+    border-bottom: 1px solid #E5E7EB;
+    align-items: center;
+}
+
+.user-row:hover {
+    background: #F9FAFB;
+}
+
+.user-username {
+    font-weight: 600;
+    color: #1F2937;
+}
+
+.user-email {
+    color: #6B7280;
+}
+
+.user-role {
+    color: #374151;
+}
+
+.status-badge {
+    display: inline-block;
+    padding: 0.25rem 0.75rem;
+    border-radius: 12px;
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+.status-active {
+    background: #D1FAE5;
+    color: #065F46;
+}
+
+.status-inactive {
+    background: #FEE2E2;
+    color: #991B1B;
+}
+
+.user-actions {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.btn-primary {
+    padding: 0.75rem 1.5rem;
+    background: linear-gradient(135deg, #7C3AED 0%, #6366F1 100%);
+    color: white;
+    border: none;
+    border-radius: 8px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.2s;
+}
+
+.btn-primary:hover {
+    transform: translateY(-2px);
+}
+
+.btn-edit,
+.btn-toggle,
+.btn-delete {
+    padding: 0.5rem 0.75rem;
+    border: none;
+    border-radius: 6px;
+    font-size: 0.875rem;
+    cursor: pointer;
+    transition: opacity 0.2s;
+}
+
+.btn-edit {
+    background: #DBEAFE;
+    color: #1E40AF;
+}
+
+.btn-toggle {
+    background: #FEF3C7;
+    color: #92400E;
+}
+
+.btn-delete {
+    background: #FEE2E2;
+    color: #991B1B;
+}
+
+.btn-edit:hover,
+.btn-toggle:hover,
+.btn-delete:hover {
+    opacity: 0.8;
+}
+
+.loading {
+    text-align: center;
+    padding: 3rem;
+    color: #6B7280;
+}

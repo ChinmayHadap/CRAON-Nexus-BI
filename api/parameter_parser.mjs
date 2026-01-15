@@ -121,6 +121,18 @@ export function substituteParameters(sql, paramValues) {
         let quotedValue
         if (value === null || value === undefined) {
             quotedValue = 'NULL'
+        } else if (Array.isArray(value)) {
+            // Handle Multi-Select (Arrays)
+            // e.g. ['A', 'B'] -> "'A', 'B'"
+            // Intended for use with IN (@Param)
+            quotedValue = value.map(v => {
+                if (typeof v === 'string') {
+                    return `'${v.replace(/'/g, "''")}'`
+                }
+                return String(v)
+            }).join(', ')
+
+            if (quotedValue === '') quotedValue = 'NULL' // Avoid syntax error for IN ()
         } else if (typeof value === 'string') {
             // Escape single quotes for SQL
             const escaped = value.replace(/'/g, "''")

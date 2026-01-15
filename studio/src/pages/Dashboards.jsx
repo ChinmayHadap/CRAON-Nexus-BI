@@ -101,6 +101,21 @@ export default function Dashboards() {
     }
   }
 
+  const handleDrillDown = ({ label, probableKey }) => {
+    if (!probableKey) return
+
+    setSlicers(prev => {
+      const next = { ...prev }
+      if (probableKey === 'branch') next.branch = label
+      if (probableKey === 'gstin') next.gstin = label
+      if (probableKey === 'date') {
+        next.fromDate = label
+        next.toDate = label
+      }
+      return next
+    })
+  }
+
   const handleTileRefresh = () => {
     fetchDashboardData()
   }
@@ -146,8 +161,8 @@ export default function Dashboards() {
                     key={db.id}
                     onClick={() => setSelectedDashboard(db)}
                     className={`px-4 py-2 rounded-md transition ${selectedDashboard?.id === db.id
-                        ? 'bg-purple-600 text-white'
-                        : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
+                      ? 'bg-purple-600 text-white'
+                      : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
                       }`}
                   >
                     {db.name}
@@ -225,6 +240,7 @@ export default function Dashboards() {
                         onRefresh={handleTileRefresh}
                         onExport={(fmt) => handleTileExport(tile, fmt)}
                         onTitleClick={() => handleTitleClick(tile)}
+                        onDrillDown={handleDrillDown}
                       />
                     )
                   ))}

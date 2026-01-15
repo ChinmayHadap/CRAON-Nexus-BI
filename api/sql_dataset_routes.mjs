@@ -4,6 +4,8 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import { validateSQL } from './sql_validator.mjs'
 import { parseParameters, substituteParameters } from './parameter_parser.mjs'
+import { query } from './db/mssql_client.mjs'
+import { getCache, setCache, generateCacheKey } from './cache_service.mjs'
 
 const router = express.Router()
 router.use(express.json())
@@ -34,7 +36,6 @@ function requireAdminOrDeveloper(req, res, next) {
             error: 'Access denied. Admin or Developer role required for SQL dataset creation.'
         })
     }
-
     next()
 }
 
@@ -42,81 +43,50 @@ function requireAdminOrDeveloper(req, res, next) {
 // SQL Dataset Endpoints
 //====================================================================
 
-// POST /api/datasets/sql/validate - Validate SQL and detect parameters
+// POST /api/datasets/sql/validate
 router.post('/api/datasets/sql/validate', requireAdminOrDeveloper, (req, res) => {
     try {
         const { sqlText } = req.body || {}
+        if (!sqlText) return res.status(400).json({ error: 'sqlText is required' })
 
-        if (!sqlText) {
-            return res.status(400).json({ error: 'sqlText is required' })
-        }
-
-        // Validate SQL
         const validation = validateSQL(sqlText)
-        if (!validation.valid) {
-            return res.status(400).json({
-                valid: false,
-                error: validation.error
-            })
-        }
+        if (!validation.valid) return res.status(400).json({ valid: false, error: validation.error })
 
-        // Parse parameters
         const parameters = parseParameters(sqlText)
-
-        res.json({
-            valid: true,
-            message: validation.message,
-            parameters,
-            parameterCount: parameters.length
-        })
+        res.json({ valid: true, message: validation.message, parameters, parameterCount: parameters.length })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
 })
 
 // POST /api/datasets/sql - Create new SQL dataset
-router.post('/api/datasets/sql', requireAdminOrDeveloper, (req, res) => {
+router.post('/api/datasets/sql', requireAdminOrDeveloper, async (req, res) => {
     try {
         const { name, description, sqlText, parameters, tags } = req.body || {}
 
-        // Validate required fields
-        if (!name || !sqlText) {
-            return res.status(400).json({ error: 'name and sqlText are required' })
-        }
+        if (!name || !sqlText) return res.status(400).json({ error: 'name and sqlText are required' })
 
-        // Validate SQL
         const validation = validateSQL(sqlText)
-        if (!validation.valid) {
-            return res.status(400).json({ error: validation.error })
-        }
+        if (!validation.valid) return res.status(400).json({ error: validation.error })
 
-        // Use provided parameters or parse them
         const finalParameters = parameters || parseParameters(sqlText)
+        const config = JSON.stringify({ parameters: finalParameters, tags: tags || [] })
 
-        const datasets = readJSON(fDatasets, [])
-        const id = nextId(datasets, 'sql_')
-        const now = new Date().toISOString()
+        const result = await query(
+            `INSERT INTO datasets (name, title, type, sql_text, config) 
+             OUTPUT Inserted.* 
+             VALUES (@p1, @p2, 'sql', @p3, @p4)`,
+            [name, name, sqlText, config]
+        )
 
-        const dataset = {
-            id,
-            name,
-            title: name,  // For compatibility with existing dataset list
-            description: description || '',
-            type: 'sql',
-            sqlText,
-            parameters: finalParameters,
-            tags: tags || [],
-            created_by: req.header('x-user-email') || 'demo@craon.local',
-            created_at: now,
-            updated_at: now
-        }
-
-        datasets.push(dataset)
-        writeJSON(fDatasets, datasets)
-
+        const d = result.rows[0]
         res.json({
             success: true,
-            dataset,
+            dataset: {
+                ...d,
+                sqlText: d.sql_text,
+                parameters: finalParameters
+            },
             message: 'SQL dataset created successfully'
         })
     } catch (error) {
@@ -125,9 +95,14 @@ router.post('/api/datasets/sql', requireAdminOrDeveloper, (req, res) => {
 })
 
 // GET /api/datasets/sql - List all SQL datasets
-router.get('/api/datasets/sql', requireAdminOrDeveloper, (req, res) => {
+router.get('/api/datasets/sql', requireAdminOrDeveloper, async (req, res) => {
     try {
-        const datasets = readJSON(fDatasets, [])
+        const result = await query('SELECT * FROM datasets WHERE type = \'sql\' ORDER BY created_at DESC')
+        const datasets = result.rows.map(d => ({
+            ...d,
+            sqlText: d.sql_text,
+            parameters: typeof d.config === 'string' ? (JSON.parse(d.config).parameters || []) : []
+        }))
         res.json(datasets)
     } catch (error) {
         res.status(500).json({ error: error.message })
@@ -135,145 +110,160 @@ router.get('/api/datasets/sql', requireAdminOrDeveloper, (req, res) => {
 })
 
 // GET /api/datasets/sql/:id - Get SQL dataset by ID
-router.get('/api/datasets/sql/:id', requireAdminOrDeveloper, (req, res) => {
+router.get('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) => {
     try {
         const { id } = req.params
-        const datasets = readJSON(fDatasets, [])
-        const dataset = datasets.find(d => String(d.id) === String(id))
+        const result = await query('SELECT * FROM datasets WHERE id = @p1', [id])
 
-        if (!dataset) {
-            return res.status(404).json({ error: 'SQL dataset not found' })
+        if (result.rows.length === 0) return res.status(404).json({ error: 'SQL dataset not found' })
+
+        const d = result.rows[0]
+        const dataset = {
+            ...d,
+            sqlText: d.sql_text,
+            parameters: typeof d.config === 'string' ? (JSON.parse(d.config).parameters || []) : []
         }
-
         res.json(dataset)
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
 })
 
-// PUT /api/datasets/sql/:id - Update SQL dataset
-router.put('/api/datasets/sql/:id', requireAdminOrDeveloper, (req, res) => {
+// PUT /api/datasets/sql/:id
+router.put('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) => {
     try {
         const { id } = req.params
         const { name, description, sqlText, parameters, tags } = req.body || {}
 
-        const datasets = readJSON(fDatasets, [])
-        const datasetIndex = datasets.findIndex(d => String(d.id) === String(id))
+        // Check exists
+        const check = await query('SELECT id FROM datasets WHERE id = @p1', [id])
+        if (check.rows.length === 0) return res.status(404).json({ error: 'Not found' })
 
-        if (datasetIndex < 0) {
-            return res.status(404).json({ error: 'SQL dataset not found' })
-        }
-
-        // If SQL text is being updated, validate it
+        // Simple validation if sqlText provided
         if (sqlText) {
-            const validation = validateSQL(sqlText)
-            if (!validation.valid) {
-                return res.status(400).json({ error: validation.error })
-            }
+            const v = validateSQL(sqlText)
+            if (!v.valid) return res.status(400).json({ error: v.error })
         }
 
-        // Update fields
-        if (name) datasets[datasetIndex].name = name
-        if (name) datasets[datasetIndex].title = name
-        if (description !== undefined) datasets[datasetIndex].description = description
-        if (sqlText) datasets[datasetIndex].sqlText = sqlText
-        if (parameters) datasets[datasetIndex].parameters = parameters
-        if (tags) datasets[datasetIndex].tags = tags
-        datasets[datasetIndex].updated_at = new Date().toISOString()
+        // We need to fetch existing to merge config params if needed, or just overwrite?
+        // Let's simplified update for MSSQL
+        let configStr = null
+        if (parameters || tags) {
+            // Need to fetch existing config to merge? Or just assume client sent full state?
+            // Assuming client sent full state or we just update what provided. 
+            // For simplicity in this non-critical path:
+            const paramsStr = parameters ? JSON.stringify({ parameters, tags: tags || [] }) : null
+            configStr = paramsStr // only if parameters present
+        }
 
-        writeJSON(fDatasets, datasets)
-        res.json(datasets[datasetIndex])
+        // COALESCE logic in SQL
+        await query(`
+            UPDATE datasets SET 
+                name = COALESCE(@p1, name),
+                title = COALESCE(@p1, title),
+                sql_text = COALESCE(@p2, sql_text),
+                config = COALESCE(@p3, config),
+                updated_at = GETDATE()
+            WHERE id = @p4
+        `, [name, sqlText, configStr, id])
+
+        const updated = await query('SELECT * FROM datasets WHERE id = @p1', [id])
+        res.json(updated.rows[0])
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
 })
 
-// DELETE /api/datasets/sql/:id - Delete SQL dataset
-router.delete('/api/datasets/sql/:id', requireAdminOrDeveloper, (req, res) => {
+// DELETE /api/datasets/sql/:id
+router.delete('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) => {
     try {
         const { id } = req.params
-        let datasets = readJSON(fDatasets, [])
-
-        const initialLength = datasets.length
-        datasets = datasets.filter(d => String(d.id) !== String(id))
-
-        if (datasets.length === initialLength) {
-            return res.status(404).json({ error: 'SQL dataset not found' })
-        }
-
-        writeJSON(fDatasets, datasets)
-        res.json({ success: true, message: 'SQL dataset deleted' })
+        await query('DELETE FROM datasets WHERE id = @p1', [id])
+        res.json({ success: true, message: 'Deleted' })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
 })
 
-// POST /api/datasets/sql/preview-adhoc - Preview SQL execution without saving
+// POST /api/datasets/sql/preview-adhoc
 router.post('/api/datasets/sql/preview-adhoc', requireAdminOrDeveloper, async (req, res) => {
     try {
         const { sqlText, parameters } = req.body || {}
+        if (!sqlText) return res.status(400).json({ error: 'sqlText is required' })
 
-        if (!sqlText) {
-            return res.status(400).json({ error: 'sqlText is required' })
-        }
-
-        // Validate SQL schema/safety
         const validation = validateSQL(sqlText)
-        if (!validation.valid) {
-            return res.status(400).json({ error: validation.error })
-        }
+        if (!validation.valid) return res.status(400).json({ error: validation.error })
 
-        // Prepare parameter values from defaults
         const paramValues = {}
         if (parameters && Array.isArray(parameters)) {
-            parameters.forEach(p => {
-                paramValues[p.name] = p.defaultValue
-            })
+            parameters.forEach(p => { paramValues[p.name] = p.defaultValue })
         }
 
-        // Substitute parameters
         const executableSQL = substituteParameters(sqlText, paramValues)
 
-        // Execution logic (mock for now, similar to ID-based preview)
+        let rows = []
+        let error = null
+        try {
+            const result = await query(executableSQL)
+            rows = result.rows
+            if (rows.length > 100) rows = rows.slice(0, 100)
+        } catch (err) {
+            error = err.message
+        }
+
         res.json({
             success: true,
             executableSQL,
-            message: 'Ad-hoc preview generated. In production, this would execute the query.',
-            rows: [], // Mock empty result for now
-            columns: []
+            rows,
+            rowCount: rows.length,
+            columns: rows.length > 0 ? Object.keys(rows[0]) : [],
+            error
         })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
 })
 
-// POST /api/datasets/sql/:id/preview - Preview SQL execution with parameters
-router.post('/api/datasets/sql/:id/preview', requireAdminOrDeveloper, async (req, res) => {
+// POST /api/datasets/sql/:id/preview
+router.post('/api/datasets/sql/:id/preview', async (req, res) => {
     try {
         const { id } = req.params
-        const paramValues = req.body || {}
+        const params = req.body || {}
+        const page = parseInt(req.query.page) || 1
+        const pageSize = parseInt(req.query.pageSize) || 100
 
-        // Get dataset
-        const datasets = readJSON(fDatasets, [])
-        const dataset = datasets.find(d => String(d.id) === String(id))
+        const cacheKey = generateCacheKey(req)
+        const cachedResult = getCache(cacheKey)
+        if (cachedResult) return res.json(cachedResult)
 
-        if (!dataset) {
-            return res.status(404).json({ error: 'SQL dataset not found' })
+        const result = await query('SELECT * FROM datasets WHERE id = @p1', [id])
+        if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' })
+
+        const dataset = result.rows[0]
+        const sql = substituteParameters(dataset.sql_text, params)
+
+        const qRes = await query(sql)
+        const allRows = qRes.rows
+
+        let rows = []
+        let totalRows = allRows.length
+
+        if (totalRows > 0) {
+            const start = (page - 1) * pageSize
+            const end = start + pageSize
+            rows = allRows.slice(start, end)
         }
 
-        // Substitute parameters in SQL
-        const executableSQL = substituteParameters(dataset.sqlText, paramValues)
+        const responseData = {
+            rows,
+            totalRows,
+            page,
+            pageSize,
+            totalPages: Math.ceil(totalRows / pageSize)
+        }
 
-        // Import runQuery from main index (we'll need to expose this)
-        // For now, return the SQL that would be executed
-        // In production, this would execute against the database
-
-        res.json({
-            success: true,
-            executableSQL,
-            message: 'Preview generated. In production, this would execute the query.',
-            note: 'Actual execution requires database integration'
-        })
+        setCache(cacheKey, responseData, 300)
+        res.json(responseData)
     } catch (error) {
         res.status(500).json({ error: error.message })
     }

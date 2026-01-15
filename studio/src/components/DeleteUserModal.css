@@ -1,0 +1,38 @@
+.delete-modal {
+    max-width: 450px;
+}
+
+.modal-body {
+    padding: 1.5rem;
+}
+
+.modal-body p {
+    margin: 0 0 1rem 0;
+    color: #374151;
+    line-height: 1.6;
+}
+
+.modal-body strong {
+    color: #1F2937;
+}
+
+.warning-text {
+    color: #DC2626;
+    font-weight: 600;
+}
+
+.btn-delete-confirm {
+    flex: 1;
+    padding: 0.75rem;
+    background: #EF4444;
+    color: white;
+    border: none;
+    border-radius: 8px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.2s;
+}
+
+.btn-delete-confirm:hover {
+    opacity: 0.9;
+}

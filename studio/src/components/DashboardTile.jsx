@@ -36,7 +36,8 @@ export function DashboardTile({
     onRemove,
     onRefresh,
     onExport,
-    onTitleClick
+    onTitleClick,
+    onDrillDown
 }) {
     const [menuOpen, setMenuOpen] = useState(false)
 
@@ -68,7 +69,25 @@ export function DashboardTile({
                         }
                     }
                 }
-            } : undefined
+            } : undefined,
+            onClick: (event, elements) => {
+                if (!elements || elements.length === 0 || !onDrillDown) return
+
+                const index = elements[0].index
+                const label = data.labels[index]
+
+                // Heuristic inference (same as ChartView)
+                let filterKey = null
+                if (['PUNE', 'MUMBAI', 'NAGPUR', 'DELHI', 'BANGALORE'].includes(label.toUpperCase())) {
+                    filterKey = 'branch' // lowercase for dashboard slicers
+                } else if (label.match(/\d{2}[A-Z]{5}\d{4}[A-Z]{1}[A-Z\d]{1}Z[A-Z\d]{1}/)) {
+                    filterKey = 'gstin'
+                } else if (Date.parse(label)) {
+                    filterKey = 'date'
+                }
+
+                onDrillDown({ label, index, probableKey: filterKey })
+            }
         }
 
         switch (visualType) {
