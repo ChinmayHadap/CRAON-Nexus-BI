@@ -1,15 +1,18 @@
 import sql from 'mssql';
 
-// Configuration
+// Configuration - ALL values must come from environment variables
+// NO DEFAULTS for security-sensitive values
 const config = {
-    user: process.env.DB_USER || 'SA',
-    password: process.env.DB_PASSWORD || 'sql@2019',
-    server: process.env.DB_HOST || '192.168.0.4',
-    database: process.env.DB_NAME || 'CRAON_Nexus_BI',
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    server: process.env.DB_HOST,
+    database: process.env.DB_NAME,
     options: {
-        encrypt: false, // For local dev/network usually false unless certs set up
-        trustServerCertificate: true, // Self-signed certs
-        enableArithAbort: true
+        encrypt: process.env.DB_ENCRYPT === 'true',
+        trustServerCertificate: process.env.DB_TRUST_SERVER_CERT === 'true',
+        enableArithAbort: true,
+        connectTimeout: parseInt(process.env.DB_CONNECT_TIMEOUT || '30000'),
+        requestTimeout: parseInt(process.env.DB_REQUEST_TIMEOUT || '60000')
     }
 };
 
@@ -18,15 +21,30 @@ let pool = null;
 
 export const getPool = async () => {
     if (pool) return pool;
+
+    // Validate required configuration before attempting connection
+    const requiredFields = ['user', 'password', 'server', 'database'];
+    const missingFields = requiredFields.filter(field => !config[field]);
+
+    if (missingFields.length > 0) {
+        const error = new Error(
+            `Missing required database configuration: ${missingFields.map(f => `DB_${f.toUpperCase()}`).join(', ')}. ` +
+            `Please set these environment variables.`
+        );
+        console.error('❌ Database Configuration Error:', error.message);
+        throw error;
+    }
+
     try {
         pool = await new sql.ConnectionPool(config).connect();
         pool.on('error', err => {
-            console.error('SQL Pool Error:', err);
+            console.error('❌ SQL Pool Error:', err);
             pool = null; // Reset on error to retry next time
         });
+        console.log('✅ Database connection pool established');
         return pool;
     } catch (err) {
-        console.error('SQL Connection Error:', err);
+        console.error('❌ SQL Connection Error:', err.message);
         throw err;
     }
 };

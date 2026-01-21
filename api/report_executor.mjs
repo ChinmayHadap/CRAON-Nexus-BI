@@ -2,7 +2,7 @@ import { runQuery } from './db.mjs'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { substituteParameters } from './parameter_parser.mjs'
+// import { substituteParameters } from './parameter_parser.mjs' // Removed for security
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -90,16 +90,43 @@ export async function executeReport(config, userRoles = "") {
         // Validate and Substitute parameters
         // Note: RLS for Ad-hoc SQL is not yet implemented (Phase 4). 
         // For now, relies on dataset being created by trusted Admin.
-        const sql = SubstituteParamsSafe(dataset.sqlText, params)
+        // Validate and Substitute parameters
+        // Note: RLS for Ad-hoc SQL is not yet implemented (Phase 4). 
+        // For now, relies on dataset being created by trusted Admin.
+        const { sql: safeSql, params: safeParams } = SubstituteParamsSafe(dataset.sqlText, params)
 
-        return runQuery(sql)
+        return runQuery(safeSql, safeParams)
     }
 
     throw new Error("Invalid report configuration: missing proc or dataset_id");
 }
 
 function SubstituteParamsSafe(sql, params) {
-    // Basic substitution
-    // TODO: Add safer typing checks here
-    return substituteParameters(sql, params)
+    // For SQLite, we need to convert @Param to $Param (or :Param) and pass values via binding.
+    // However, runQuery expects (sql, params).
+    // The previous implementation used string substitution which is unsafe.
+    // We will convert the query to use named parameters supported by sql.js ($param)
+
+    // 1. Find all @Param in SQL
+    // 2. Replace with $Param
+    // 3. Create new params object with $ keys
+
+    let newSql = sql;
+    let newParams = {};
+
+    // Replace @ParamName with $ParamName
+    // Regex for @Param: @[a-zA-Z0-9_]+
+    newSql = newSql.replace(/@([a-zA-Z0-9_]+)/g, (match, paramName) => {
+        const val = params[paramName];
+        newParams['$' + paramName] = (val === undefined) ? null : val;
+        return '$' + paramName;
+    });
+
+    // We can't return just SQL string anymore because runQuery needs params.
+    // But executeReport calls: const sql = SubstituteParamsSafe(...); return runQuery(sql);
+    // So we need to change executeReport to handle object return or change SubstituteParamsSafe 
+    // to return { sql, params }.
+
+    // Hack: For now, we update the caller to handle this.
+    return { sql: newSql, params: newParams };
 }

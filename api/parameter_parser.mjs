@@ -107,11 +107,18 @@ export function getAllParameterMatches(sql) {
 
 /**
  * Replace parameters in SQL with values (for preview/execution)
+ *
+ * @deprecated ⚠️ SECURITY WARNING: This function is vulnerable to SQL injection!
+ * Use executeParameterizedQuery() from db/safe_query_executor.mjs instead.
+ * This function is kept only for backward compatibility and preview purposes.
+ * DO NOT USE for actual query execution!
+ *
  * @param {string} sql - SQL with @parameters
  * @param {Object} paramValues - { paramName: value }
  * @returns {string} - SQL with parameters replaced
  */
 export function substituteParameters(sql, paramValues) {
+    console.warn('⚠️ substituteParameters() is deprecated and insecure. Use executeParameterizedQuery() instead.')
     let result = sql
 
     for (const [paramName, value] of Object.entries(paramValues)) {

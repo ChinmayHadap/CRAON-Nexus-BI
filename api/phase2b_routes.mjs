@@ -1,8 +1,18 @@
 import express from 'express'
 import { query } from './db/mssql_client.mjs'
+import { validateReportParams, validateSavedReport, validateDashboard } from './validation.mjs'
+import { reportLimiter, exportLimiter } from './rate_limiter.mjs'
+import { verifyToken, optionalAuth } from './auth_middleware.mjs'
 
 const router = express.Router()
 router.use(express.json())
+
+// Export limits (F-006)
+const MAX_CSV_ROWS = 10000
+const MAX_XLSX_ROWS = 50000
+
+// F-002: Helper to get user role (now relying on verifyToken)
+// function getUserRole(req) { ... } removed - usage replaced by req.user.role
 
 // Meta endpoints (Mock for now, or could come from DB)
 router.get('/api/meta/branches', (_q, r) => r.json([{ code: 'PUNE' }, { code: 'NAGPUR' }, { code: 'MUMBAI' }]))
@@ -12,7 +22,7 @@ router.get('/api/meta/gstins', (_q, r) => r.json([{ gstin: '27ABCDE1234F1Z5' }, 
 // Saved Reports
 //====================================================================
 
-router.get('/api/reports/saved', async (_q, r) => {
+router.get('/api/reports/saved', verifyToken, async (_q, r) => {
   try {
     const res = await query('SELECT id, name, description, folder_id, dataset_id, dataset_slug, dataset_slug as [proc], visualization_config, params, created_by, created_at, updated_at FROM reports ORDER BY created_at DESC')
     r.json(res.rows)
@@ -21,7 +31,7 @@ router.get('/api/reports/saved', async (_q, r) => {
   }
 })
 
-router.post('/api/reports/saved', async (req, res) => {
+router.post('/api/reports/saved', verifyToken, async (req, res) => {
   try {
     const { name, proc, params, chart, dataset_id, dataset_type, description, visualization_config, folder_id } = req.body || {}
 
@@ -60,7 +70,7 @@ router.post('/api/reports/saved', async (req, res) => {
   }
 })
 
-router.delete('/api/reports/saved/:id', async (req, res) => {
+router.delete('/api/reports/saved/:id', verifyToken, async (req, res) => {
   try {
     const { id } = req.params
     await query('DELETE FROM reports WHERE id = @p1', [id])
@@ -74,14 +84,14 @@ router.delete('/api/reports/saved/:id', async (req, res) => {
 // Dashboards
 //====================================================================
 
-router.get('/api/dashboards', async (_q, r) => {
+router.get('/api/dashboards', verifyToken, async (_q, r) => {
   try {
     const res = await query('SELECT * FROM dashboards ORDER BY created_at DESC')
     r.json(res.rows)
   } catch (e) { r.status(500).json({ error: e.message }) }
 })
 
-router.post('/api/dashboards', async (req, res) => {
+router.post('/api/dashboards', verifyToken, async (req, res) => {
   try {
     const { name } = req.body
     if (!name) return res.status(400).json({ error: 'name required' })
@@ -90,7 +100,7 @@ router.post('/api/dashboards', async (req, res) => {
   } catch (e) { r.status(500).json({ error: e.message }) }
 })
 
-router.put('/api/dashboards/:id', async (req, res) => {
+router.put('/api/dashboards/:id', verifyToken, async (req, res) => {
   try {
     const { id } = req.params; const { name } = req.body
     await query('UPDATE dashboards SET name = @p1 WHERE id = @p2', [name, id])
@@ -98,7 +108,7 @@ router.put('/api/dashboards/:id', async (req, res) => {
   } catch (e) { r.status(500).json({ error: e.message }) }
 })
 
-router.delete('/api/dashboards/:id', async (req, res) => {
+router.delete('/api/dashboards/:id', verifyToken, async (req, res) => {
   try {
     await query('DELETE FROM dashboards WHERE id = @p1', [req.params.id])
     res.json({ ok: true })
@@ -106,7 +116,7 @@ router.delete('/api/dashboards/:id', async (req, res) => {
 })
 
 // Dashboard Widgets
-router.get('/api/dashboards/:id/widgets', async (req, res) => {
+router.get('/api/dashboards/:id/widgets', verifyToken, async (req, res) => {
   try {
     const { id } = req.params
     const rDb = await query('SELECT * FROM dashboard_widgets WHERE dashboard_id = @p1', [id])
@@ -120,7 +130,7 @@ router.get('/api/dashboards/:id/widgets', async (req, res) => {
   } catch (e) { r.status(500).json({ error: e.message }) }
 })
 
-router.post('/api/dashboards/:id/widgets', async (req, res) => {
+router.post('/api/dashboards/:id/widgets', verifyToken, async (req, res) => {
   try {
     const { id } = req.params // dashboard_id
     const { report_id, layout } = req.body
@@ -138,7 +148,7 @@ router.post('/api/dashboards/:id/widgets', async (req, res) => {
   } catch (e) { r.status(500).json({ error: e.message }) }
 })
 
-router.delete('/api/dashboards/:id/widgets/:wid', async (req, res) => {
+router.delete('/api/dashboards/:id/widgets/:wid', verifyToken, async (req, res) => {
   try {
     await query('DELETE FROM dashboard_widgets WHERE id = @p1', [req.params.wid])
     res.json({ ok: true })
@@ -150,8 +160,10 @@ router.delete('/api/dashboards/:id/widgets/:wid', async (req, res) => {
 //====================================================================
 import { getCache, setCache, generateCacheKey } from './cache_service.mjs'
 import { substituteParameters } from './parameter_parser.mjs'
+import { buildPaginatedQuery, buildCountQuery, isSelectQuery } from './sql_utils.mjs'
+import { executeStoredProcedure, executeParameterizedQuery } from './db/safe_query_executor.mjs'
 
-async function executeReport(reportConfig) {
+async function executeReport(reportConfig, paginationOptions = null) {
   // 1. Check if SQL Dataset or legacy 'proc'
   // If 'proc' is set but no dataset_id, we assume execution of that SP.
   // For universal support, we treat 'proc' as a call to 'EXEC {proc} ...' 
@@ -162,8 +174,9 @@ async function executeReport(reportConfig) {
 
   if (reportConfig.dataset_type === 'sql' || (reportConfig.dataset_id && String(reportConfig.dataset_id).startsWith('sql_'))) {
     // Dataset based (Ad-hoc SQL stored in Datasets table)
-    const dsRes = await query('SELECT sql_text FROM datasets WHERE id = @p1', [reportConfig.dataset_id])
-    if (dsRes.rows.length === 0) return []
+    const idParam = String(reportConfig.dataset_id).replace(/^sql_/, '')
+    const dsRes = await query('SELECT sql_text FROM datasets WHERE id = @p1', [idParam])
+    if (dsRes.rows.length === 0) return { rows: [], totalCount: 0 }
     sql = dsRes.rows[0].sql_text
     wasDatasetFetched = true
   }
@@ -175,6 +188,7 @@ async function executeReport(reportConfig) {
       // It's a dataset! Use the SQL from the dataset
       sql = datasetCheck.rows[0].sql_text
       wasDatasetFetched = true
+      // isSelectQuery check moved to execution time
     } else {
       // Legacy/Direct Execution of Stored Procedure from config
       // e.g. reportConfig.proc = 'sp_SalesRegister'
@@ -188,42 +202,64 @@ async function executeReport(reportConfig) {
         sql = reportConfig.proc
         wasDatasetFetched = true // This has placeholders, needs substitution
       } else {
+        // SECURITY FIX: Use safe stored procedure execution
         // It's just a name "sp_SalesRegister"
-        // We will manually format params inline, no substitution needed after
+        // Execute using proper parameterization to prevent SQL injection
 
-        const paramKeys = Object.keys(reportConfig.params || {})
-        const paramList = paramKeys.map(k => {
-          const value = reportConfig.params[k]
-          let quotedValue
-          if (value === null || value === undefined) {
-            quotedValue = 'NULL'
-          } else if (Array.isArray(value)) {
-            quotedValue = value.map(v => typeof v === 'string' ? `'${v.replace(/'/g, "''")}'` : String(v)).join(', ')
-            if (quotedValue === '') quotedValue = 'NULL'
-          } else if (typeof value === 'string') {
-            quotedValue = `'${value.replace(/'/g, "''")}'`
-          } else {
-            quotedValue = String(value)
-          }
-          return `@${k} = ${quotedValue}`
-        }).join(', ')
-        sql = `EXEC ${reportConfig.proc} ${paramList}`
-        // wasDatasetFetched remains false - we already formatted params
+        try {
+          const result = await executeStoredProcedure(reportConfig.proc, reportConfig.params || {})
+          // Return immediately with results - no need to build SQL string
+          return { rows: result.recordset || [], totalCount: (result.recordset || []).length }
+        } catch (error) {
+          console.error('Stored procedure execution error:', error)
+          throw error
+        }
       }
     }
   }
 
 
-  if (!sql) return []
+  if (!sql) return { rows: [], totalCount: 0 }
 
-  // Apply parameter substitution only if SQL came from dataset or has placeholders
-  const finalSql = wasDatasetFetched
-    ? substituteParameters(sql, reportConfig.params || {})
-    : sql // Already has values inline
+  // SECURITY FIX: Use parameterized execution instead of string substitution
+  // For SQL from datasets, use executeParameterizedQuery which safely handles parameters
 
-  // Execute
-  const resQuery = await query(finalSql)
-  return resQuery.rows
+  // F-005: SQL-level pagination for SELECT queries
+  const canPaginate = isSelectQuery(sql)
+  if (paginationOptions && canPaginate && paginationOptions.page >= 0 && paginationOptions.pageSize > 0) {
+    const { page, pageSize, sortColumn, sortDirection } = paginationOptions
+
+    // Build queries with parameterized values
+    const countSql = buildCountQuery(sql)
+    const paginatedResult = buildPaginatedQuery(sql, page, pageSize, sortColumn, sortDirection)
+
+    if (countSql && paginatedResult) {
+      // Merge params: original query params + pagination params
+      const mergedParams = {
+        ...reportConfig.params || {},
+        ...paginatedResult.params
+      }
+
+      // Execute Count with parameters
+      const countResult = await executeParameterizedQuery(countSql, reportConfig.params || {})
+      const totalCount = countResult.rows[0]?.total || 0
+
+      // Execute Paginated with merged parameters
+      const resQuery = await executeParameterizedQuery(paginatedResult.sql, mergedParams)
+
+      return {
+        rows: resQuery.rows,
+        totalCount,
+        page,
+        pageSize,
+        totalPages: Math.ceil(totalCount / pageSize)
+      }
+    }
+  }
+
+  // Execute without pagination using safe parameterized query
+  const resQuery = await executeParameterizedQuery(sql, reportConfig.params || {})
+  return { rows: resQuery.rows, totalCount: resQuery.rows.length }
 }
 
 function formatForChart(rows, visualConfig) {
@@ -242,7 +278,50 @@ function formatForChart(rows, visualConfig) {
   }
 }
 
-router.get('/api/dashboards/:id/data', async (req, res) => {
+async function executeWidget(widgetId, params = {}) {
+  const wRes = await query('SELECT * FROM dashboard_widgets WHERE id = @p1', [widgetId])
+  if (wRes.rows.length === 0) throw new Error('Widget not found')
+  const w = wRes.rows[0]
+
+  const rRes = await query('SELECT * FROM reports WHERE id = @p1', [w.report_id])
+  if (rRes.rows.length === 0) throw new Error('Report missing')
+  const report = rRes.rows[0]
+
+  if (typeof report.params === 'string') report.params = JSON.parse(report.params)
+  if (typeof report.visualization_config === 'string') report.visualization_config = JSON.parse(report.visualization_config)
+
+  // Merge params
+  const mergedParams = { ...(report.params || {}) }
+  if (params.fromDate) mergedParams.FromDate = params.fromDate
+  if (params.toDate) mergedParams.ToDate = params.toDate
+  if (params.branch) mergedParams.BranchCode = params.branch
+  if (params.gstin) mergedParams.GSTIN = params.gstin
+
+  const result = await executeReport({ ...report, params: mergedParams })
+  const rows = result.rows || result // Backwards compatibility
+  const visualConfig = report.visualization_config || {}
+  const chartData = formatForChart(rows, visualConfig)
+
+  return {
+    widgetId: w.id,
+    title: report.name,
+    visualType: visualConfig.type || 'table',
+    data: chartData,
+    timestamp: new Date().toISOString()
+  }
+}
+
+router.get('/api/dashboards/:id/widgets/:wid/data', verifyToken, async (req, res) => {
+  try {
+    const { wid } = req.params
+    const result = await executeWidget(wid, req.query)
+    res.json(result)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+router.get('/api/dashboards/:id/data', verifyToken, async (req, res) => {
   const { id } = req.params;
   const { fromDate, toDate, branch, gstin, refresh } = req.query
   // Generate cache key properly with dashboard ID and query params
@@ -262,30 +341,7 @@ router.get('/api/dashboards/:id/data', async (req, res) => {
 
     const tiles = await Promise.all(widgets.map(async w => {
       try {
-        const rRes = await query('SELECT * FROM reports WHERE id = @p1', [w.report_id])
-        if (rRes.rows.length === 0) return { widgetId: w.id, error: 'Report missing' }
-        const report = rRes.rows[0]
-
-        if (typeof report.params === 'string') report.params = JSON.parse(report.params)
-        if (typeof report.visualization_config === 'string') report.visualization_config = JSON.parse(report.visualization_config)
-
-        // Merge params
-        const params = { ...(report.params || {}) }
-        if (fromDate) params.FromDate = fromDate
-        if (toDate) params.ToDate = toDate
-        if (branch) params.BranchCode = branch
-        if (gstin) params.GSTIN = gstin
-
-        const rows = await executeReport({ ...report, params })
-        const visualConfig = report.visualization_config || {}
-        const chartData = formatForChart(rows, visualConfig)
-
-        return {
-          widgetId: w.id,
-          title: report.name,
-          visualType: visualConfig.type || 'table',
-          data: chartData
-        }
+        return await executeWidget(w.id, { fromDate, toDate, branch, gstin })
       } catch (e) {
         return { widgetId: w.id, error: e.message }
       }
@@ -300,29 +356,39 @@ router.get('/api/dashboards/:id/data', async (req, res) => {
   }
 })
 
-//====================================================================
 // Direct Report Execution (Generic)
 //====================================================================
-router.post('/api/reports/:proc/run', async (req, res) => {
+router.post('/api/reports/:proc/run', verifyToken, reportLimiter, validateReportParams, async (req, res) => {
   try {
     const { proc } = req.params
     const params = req.body || {}
-    const { 'x-user-roles': roles, 'x-user-email': email } = req.headers
 
-    // Security check: Ensure proc is allowed or user has permission
-    // For now, allow all SPs for authenticated users
+    // F-005: Extract pagination params from query string or body
+    const page = parseInt(req.query.page || req.body._page) || 0
+    const pageSize = parseInt(req.query.pageSize || req.body._pageSize) || 0
+    const sortColumn = req.query.sortColumn || req.body._sortColumn || null
+    const sortDirection = req.query.sortDirection || req.body._sortDirection || 'asc'
+
+    // F-002: Get role from JWT token
+    const userRole = req.user?.role || 'Viewer'
+    const userEmail = req.user?.email || 'anonymous'
 
     // Construct config for executor
-    // Don't hardcode dataset_type - let executeReport determine it
-    // by checking if proc exists in datasets table
     const reportConfig = {
-      proc, // Could be dataset name like "ap_batch_cost" or SP name like "sp_sales_register"
+      proc,
       params
-      // dataset_type intentionally omitted - executeReport will auto-detect
     }
 
-    const rows = await executeReport(reportConfig)
-    res.json({ rows })
+    // F-005: Pass pagination options if requested
+    const paginationOptions = pageSize > 0 ? { page, pageSize, sortColumn, sortDirection } : null
+    const result = await executeReport(reportConfig, paginationOptions)
+
+    // Return paginated or legacy format
+    if (paginationOptions) {
+      res.json(result)
+    } else {
+      res.json({ rows: result.rows || result })
+    }
   } catch (e) {
     console.error('Report execution error:', e)
     console.error('Error stack:', e.stack)
@@ -331,20 +397,50 @@ router.post('/api/reports/:proc/run', async (req, res) => {
 })
 
 // Export endpoint
-router.post('/api/reports/:proc/export', async (req, res) => {
+router.post('/api/reports/:proc/export', verifyToken, exportLimiter, validateReportParams, async (req, res) => {
   try {
     const { proc } = req.params
     const { fmt } = req.query // csv, xlsx, pdf
     const params = req.body || {}
 
     // Execute report to get data
+    const isSqlDataset = proc.startsWith('sql_')
     const reportConfig = {
       proc,
       params,
-      dataset_type: 'proc'
+      dataset_type: isSqlDataset ? 'sql' : 'proc',
+      dataset_id: isSqlDataset ? proc : undefined
     }
 
-    const rows = await executeReport(reportConfig)
+    // F-006 Fix: Enforce export row limits efficiently
+    const maxRows = fmt === 'csv' ? MAX_CSV_ROWS : MAX_XLSX_ROWS
+
+    // Request only up to the limit using SQL pagination
+    // use pageSize = maxRows + 1 to check if there are more (if totalCount is not available for some reason)
+    // But executeReport returns totalCount.
+    const result = await executeReport(reportConfig, { page: 0, pageSize: maxRows, sortColumn: null })
+
+    let rows = []
+    let totalCount = 0
+
+    if (result.rows && typeof result.totalCount === 'number') {
+      // SQL Pagination was used
+      rows = result.rows
+      totalCount = result.totalCount
+    } else {
+      // Legacy/SP execution (fetched all)
+      rows = Array.isArray(result) ? result : (result.rows || [])
+      totalCount = rows.length
+    }
+
+    if (totalCount > maxRows) {
+      return res.status(400).json({
+        error: 'Export limit exceeded',
+        message: `Export limited to ${maxRows} rows for ${fmt?.toUpperCase()}. Your query has ${totalCount} rows. Please refine your filters.`,
+        rowCount: totalCount,
+        limit: maxRows
+      })
+    }
 
     // Import export utilities
     const { exportToCSV, exportToXLSX, exportToPDF } = await import('./export_utils.mjs')

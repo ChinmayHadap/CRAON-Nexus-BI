@@ -1,12 +1,22 @@
 import jwt from 'jsonwebtoken'
 
-const JWT_SECRET = process.env.JWT_SECRET || 'nexus-secret-key-change-in-production'
+// JWT_SECRET must be set via environment variable - NO DEFAULT for security
+const JWT_SECRET = process.env.JWT_SECRET
+
+if (!JWT_SECRET) {
+    throw new Error(
+        '❌ CRITICAL: JWT_SECRET environment variable is not set. ' +
+        'This is required for secure authentication. ' +
+        'Generate a strong secret: openssl rand -base64 32'
+    )
+}
 
 /**
  * Middleware to verify JWT token
  */
 export function verifyToken(req, res, next) {
     try {
+        console.log('Verifying token for:', req.url);
         const authHeader = req.headers.authorization
 
         if (!authHeader || !authHeader.startsWith('Bearer ')) {

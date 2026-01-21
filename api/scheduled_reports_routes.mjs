@@ -1,63 +1,55 @@
 import express from 'express'
-import fs from 'fs'
-import path from 'path'
-import { fileURLToPath } from 'url'
 import { verifyToken, requireRole } from './auth_middleware.mjs'
 import { scheduleReportJob, removeJob, runJobNow } from './scheduler.mjs'
 import { generatePDF } from './pdf_service.mjs'
 import { sendEmail, generateReportEmail } from './email_service.mjs'
-import { parseParameters, substituteParameters } from './parameter_parser.mjs'
-import { runQuery } from './db.mjs'
+import { executeParameterizedQuery, executeStoredProcedure } from './db/safe_query_executor.mjs'
+import { query } from './db/mssql_client.mjs'
 
 const router = express.Router()
 router.use(express.json())
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
-
-const dbDir = path.join(__dirname, 'db')
-const fScheduled = path.join(dbDir, 'scheduled_reports.json')
-const fExecutions = path.join(dbDir, 'report_executions.json')
-const fDatasets = path.join(dbDir, 'sql_datasets.json')
-const fSaved = path.join(dbDir, 'saved_reports.json')
-
-const readJSON = (fp) => { try { return JSON.parse(fs.readFileSync(fp, 'utf8')) } catch { return [] } }
-const writeJSON = (fp, obj) => fs.writeFileSync(fp, JSON.stringify(obj, null, 2), 'utf8')
-const nextId = (arr) => (arr.reduce((m, it) => Math.max(m, it.id || 0), 0)) + 1
-
 // Helper to execute report data for export
 async function fetchReportData(reportId, params) {
-    const reports = readJSON(fSaved)
-    const report = reports.find(r => String(r.id) === String(reportId))
+    const reportRes = await query('SELECT * FROM reports WHERE id = @p1', [reportId])
+    const report = reportRes.rows[0]
     if (!report) throw new Error('Report not found')
 
     let data = []
 
-    if (report.dataset_type === 'sql' || (report.dataset_id && String(report.dataset_id).startsWith('sql_'))) {
-        const datasets = readJSON(fDatasets)
-        const dataset = datasets.find(d => String(d.id) === String(report.dataset_id))
-        if (!dataset) throw new Error('Dataset not found')
+    // Parse saved report params
+    let reportParams = typeof report.params === 'string' ? JSON.parse(report.params) : (report.params || {})
+    // Merge with request params
+    const mergedParams = { ...reportParams, ...(params || {}) }
 
-        const sql = substituteParameters(dataset.sqlText, params || report.params || {})
-        const results = await runQuery(sql)
-        if (results && results.length > 0) {
-            const columns = results[0].columns
-            data = results[0].values.map(row => {
-                const obj = {}
-                columns.forEach((col, i) => obj[col] = row[i])
-                return obj
-            })
-        }
+    if (report.dataset_type === 'sql' || (report.dataset_id && String(report.dataset_id).startsWith('sql_'))) {
+        const dsId = String(report.dataset_id).replace(/^sql_/, '')
+        const dsRes = await query('SELECT sql_text FROM datasets WHERE id = @p1', [dsId])
+
+        if (dsRes.rows.length === 0) throw new Error('Dataset not found')
+
+        const datasetSql = dsRes.rows[0].sql_text
+        const results = await executeParameterizedQuery(datasetSql, mergedParams)
+        data = results.rows || []
     } else {
-        // Fallback or SP logic (simplified)
-        // Ideally we call the SP runner
-        data = []
+        // Fallback
+        if (report.proc) {
+            // Execute Safe Stored Procedure
+            const results = await executeStoredProcedure(report.proc, mergedParams)
+            data = results.recordset || []
+        }
     }
+
+    // Parse viz config if string
+    let vizConfig = report.visualization_config
+    try {
+        if (typeof vizConfig === 'string') vizConfig = JSON.parse(vizConfig)
+    } catch { }
 
     return {
         name: report.title || report.name,
         description: report.description,
-        visualization_config: report.visualization_config,
+        visualization_config: vizConfig,
         data: data
     }
 }
@@ -102,9 +94,13 @@ router.post('/api/reports/email', verifyToken, async (req, res) => {
 })
 
 // GET /api/scheduled-reports
-router.get('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), (req, res) => {
+router.get('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
     try {
-        const jobs = readJSON(fScheduled)
+        const jobsRes = await query('SELECT * FROM scheduled_reports ORDER BY created_at DESC')
+        const jobs = jobsRes.rows.map(job => ({
+            ...job,
+            recipients: safeJsonParse(job.recipients, [])
+        }))
         res.json(jobs)
     } catch (error) {
         res.status(500).json({ error: error.message })
@@ -112,7 +108,7 @@ router.get('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Develop
 })
 
 // POST /api/scheduled-reports
-router.post('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), (req, res) => {
+router.post('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
     try {
         const { report_id, schedule, schedule_description, format, recipients, subject, is_active } = req.body
 
@@ -120,22 +116,26 @@ router.post('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Develo
             return res.status(400).json({ error: 'Missing required fields' })
         }
 
-        const jobs = readJSON(fScheduled)
-        const newJob = {
-            id: nextId(jobs),
+        const recipientsJson = JSON.stringify(Array.isArray(recipients) ? recipients : [recipients])
+
+        const q = `
+            INSERT INTO scheduled_reports (report_id, schedule, schedule_description, format, recipients, subject, is_active, created_by)
+            OUTPUT INSERTED.*
+            VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8)
+        `
+        const result = await query(q, [
             report_id,
             schedule,
-            schedule_description: schedule_description || schedule,
-            format: format || 'pdf',
-            recipients: Array.isArray(recipients) ? recipients : [recipients],
+            schedule_description || schedule,
+            format || 'pdf',
+            recipientsJson,
             subject,
-            is_active: is_active !== undefined ? is_active : true,
-            created_by: req.user.id,
-            created_at: new Date().toISOString()
-        }
+            is_active !== undefined ? (is_active ? 1 : 0) : 1, // Ensure 1/0 for BIT
+            req.user.id || 'admin'
+        ])
 
-        jobs.push(newJob)
-        writeJSON(fScheduled, jobs)
+        const newJob = result.rows[0]
+        newJob.recipients = safeJsonParse(newJob.recipients, [])
 
         // Activate schedule
         scheduleReportJob(newJob)
@@ -147,21 +147,45 @@ router.post('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Develo
 })
 
 // PUT /api/scheduled-reports/:id
-router.put('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), (req, res) => {
+router.put('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
     try {
         const { id } = req.params
         const updates = req.body
 
-        const jobs = readJSON(fScheduled)
-        const index = jobs.findIndex(j => String(j.id) === String(id))
+        // Verify exists
+        const check = await query('SELECT * FROM scheduled_reports WHERE id = @p1', [id])
+        if (check.rows.length === 0) return res.status(404).json({ error: 'Job not found' })
 
-        if (index === -1) {
-            return res.status(404).json({ error: 'Job not found' })
-        }
+        const current = check.rows[0]
 
-        const updatedJob = { ...jobs[index], ...updates, updated_at: new Date().toISOString() }
-        jobs[index] = updatedJob
-        writeJSON(fScheduled, jobs)
+        // Build Update
+        // Note: For simplicity, update specific fields if present.
+        // Or blindly update params.
+        const recipientsJson = updates.recipients ? JSON.stringify(updates.recipients) : current.recipients
+        const isActive = updates.is_active !== undefined ? (updates.is_active ? 1 : 0) : current.is_active
+
+        // This is a bit tedious to build dynamic SQL safely without helper.
+        // I'll update all fields passed or fallback to current.
+        const q = `
+            UPDATE scheduled_reports 
+            SET report_id = @p1, schedule = @p2, schedule_description = @p3, format = @p4, 
+                recipients = @p5, subject = @p6, is_active = @p7, updated_at = GETDATE()
+            OUTPUT INSERTED.*
+            WHERE id = @p8
+        `
+        const resUpdate = await query(q, [
+            updates.report_id || current.report_id,
+            updates.schedule || current.schedule,
+            updates.schedule_description || current.schedule_description,
+            updates.format || current.format,
+            recipientsJson,
+            updates.subject || current.subject,
+            isActive,
+            id
+        ])
+
+        const updatedJob = resUpdate.rows[0]
+        updatedJob.recipients = safeJsonParse(updatedJob.recipients, [])
 
         // Refresh schedule
         scheduleReportJob(updatedJob)
@@ -173,17 +197,14 @@ router.put('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Dev
 })
 
 // DELETE /api/scheduled-reports/:id
-router.delete('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), (req, res) => {
+router.delete('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
     try {
         const { id } = req.params
-        let jobs = readJSON(fScheduled)
 
-        if (!jobs.find(j => String(j.id) === String(id))) {
-            return res.status(404).json({ error: 'Job not found' })
-        }
-
-        jobs = jobs.filter(j => String(j.id) !== String(id))
-        writeJSON(fScheduled, jobs)
+        // Delete executions first? Or Cascade? migration didn't set cascade.
+        // Manually delete history
+        await query('DELETE FROM report_executions WHERE scheduled_report_id = @p1', [id])
+        await query('DELETE FROM scheduled_reports WHERE id = @p1', [id])
 
         // Stop job
         removeJob(id)
@@ -211,16 +232,26 @@ router.post('/api/scheduled-reports/:id/run', verifyToken, requireRole(['Admin',
 })
 
 // GET /api/scheduled-reports/:id/history
-router.get('/api/scheduled-reports/:id/history', verifyToken, requireRole(['Admin', 'Developer']), (req, res) => {
+router.get('/api/scheduled-reports/:id/history', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
     try {
         const { id } = req.params
-        const history = readJSON(fExecutions)
-        const jobHistory = history.filter(h => String(h.scheduled_report_id) === String(id))
-
-        res.json(jobHistory)
+        const historyRes = await query('SELECT * FROM report_executions WHERE scheduled_report_id = @p1 ORDER BY executed_at DESC', [id])
+        const history = historyRes.rows.map(h => ({
+            ...h,
+            recipients: safeJsonParse(h.recipients, [])
+        }))
+        res.json(history)
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
 })
+
+function safeJsonParse(str, fallback) {
+    try {
+        return JSON.parse(str)
+    } catch {
+        return fallback
+    }
+}
 
 export default router

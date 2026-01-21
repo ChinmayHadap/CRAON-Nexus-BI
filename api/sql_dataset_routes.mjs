@@ -6,6 +6,9 @@ import { validateSQL } from './sql_validator.mjs'
 import { parseParameters, substituteParameters } from './parameter_parser.mjs'
 import { query } from './db/mssql_client.mjs'
 import { getCache, setCache, generateCacheKey } from './cache_service.mjs'
+import { verifyToken } from './auth_middleware.mjs'
+import { buildPaginatedQuery, buildCountQuery, isSelectQuery } from './sql_utils.mjs'
+import { executeParameterizedQuery } from './db/safe_query_executor.mjs'
 
 const router = express.Router()
 router.use(express.json())
@@ -29,9 +32,9 @@ if (!fs.existsSync(fDatasets)) writeJSON(fDatasets, [])
 //====================================================================
 
 function requireAdminOrDeveloper(req, res, next) {
-    const userRoles = req.header('x-user-roles') || ''
+    const userRole = req.user?.role || ''
 
-    if (!userRoles.includes('Admin') && !userRoles.includes('Developer') && !userRoles.includes('Finance')) {
+    if (userRole !== 'Admin' && userRole !== 'Developer' && userRole !== 'Finance') {
         return res.status(403).json({
             error: 'Access denied. Admin or Developer role required for SQL dataset creation.'
         })
@@ -44,7 +47,7 @@ function requireAdminOrDeveloper(req, res, next) {
 //====================================================================
 
 // POST /api/datasets/sql/validate
-router.post('/api/datasets/sql/validate', requireAdminOrDeveloper, (req, res) => {
+router.post('/api/datasets/sql/validate', verifyToken, requireAdminOrDeveloper, (req, res) => {
     try {
         const { sqlText } = req.body || {}
         if (!sqlText) return res.status(400).json({ error: 'sqlText is required' })
@@ -60,7 +63,7 @@ router.post('/api/datasets/sql/validate', requireAdminOrDeveloper, (req, res) =>
 })
 
 // POST /api/datasets/sql - Create new SQL dataset
-router.post('/api/datasets/sql', requireAdminOrDeveloper, async (req, res) => {
+router.post('/api/datasets/sql', verifyToken, requireAdminOrDeveloper, async (req, res) => {
     try {
         const { name, description, sqlText, parameters, tags } = req.body || {}
 
@@ -95,7 +98,7 @@ router.post('/api/datasets/sql', requireAdminOrDeveloper, async (req, res) => {
 })
 
 // GET /api/datasets/sql - List all SQL datasets
-router.get('/api/datasets/sql', requireAdminOrDeveloper, async (req, res) => {
+router.get('/api/datasets/sql', verifyToken, requireAdminOrDeveloper, async (req, res) => {
     try {
         const result = await query('SELECT * FROM datasets WHERE type = \'sql\' ORDER BY created_at DESC')
         const datasets = result.rows.map(d => ({
@@ -110,7 +113,7 @@ router.get('/api/datasets/sql', requireAdminOrDeveloper, async (req, res) => {
 })
 
 // GET /api/datasets/sql/:id - Get SQL dataset by ID
-router.get('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) => {
+router.get('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res) => {
     try {
         const { id } = req.params
         const result = await query('SELECT * FROM datasets WHERE id = @p1', [id])
@@ -130,7 +133,7 @@ router.get('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) =>
 })
 
 // PUT /api/datasets/sql/:id
-router.put('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) => {
+router.put('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res) => {
     try {
         const { id } = req.params
         const { name, description, sqlText, parameters, tags } = req.body || {}
@@ -175,7 +178,7 @@ router.put('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) =>
 })
 
 // DELETE /api/datasets/sql/:id
-router.delete('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res) => {
+router.delete('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res) => {
     try {
         const { id } = req.params
         await query('DELETE FROM datasets WHERE id = @p1', [id])
@@ -186,7 +189,7 @@ router.delete('/api/datasets/sql/:id', requireAdminOrDeveloper, async (req, res)
 })
 
 // POST /api/datasets/sql/preview-adhoc
-router.post('/api/datasets/sql/preview-adhoc', requireAdminOrDeveloper, async (req, res) => {
+router.post('/api/datasets/sql/preview-adhoc', verifyToken, requireAdminOrDeveloper, async (req, res) => {
     try {
         const { sqlText, parameters } = req.body || {}
         if (!sqlText) return res.status(400).json({ error: 'sqlText is required' })
@@ -199,12 +202,14 @@ router.post('/api/datasets/sql/preview-adhoc', requireAdminOrDeveloper, async (r
             parameters.forEach(p => { paramValues[p.name] = p.defaultValue })
         }
 
-        const executableSQL = substituteParameters(sqlText, paramValues)
+        // SECURITY FIX: Use parameterized query execution
+        const executableSQL = substituteParameters(sqlText, paramValues) // Keep for preview display only
 
         let rows = []
         let error = null
         try {
-            const result = await query(executableSQL)
+            // Execute using safe parameterized query (NOT the string-substituted SQL)
+            const result = await executeParameterizedQuery(sqlText, paramValues)
             rows = result.rows
             if (rows.length > 100) rows = rows.slice(0, 100)
         } catch (err) {
@@ -213,7 +218,7 @@ router.post('/api/datasets/sql/preview-adhoc', requireAdminOrDeveloper, async (r
 
         res.json({
             success: true,
-            executableSQL,
+            executableSQL, // For preview/debugging only
             rows,
             rowCount: rows.length,
             columns: rows.length > 0 ? Object.keys(rows[0]) : [],
@@ -225,12 +230,24 @@ router.post('/api/datasets/sql/preview-adhoc', requireAdminOrDeveloper, async (r
 })
 
 // POST /api/datasets/sql/:id/preview
-router.post('/api/datasets/sql/:id/preview', async (req, res) => {
+router.post('/api/datasets/sql/:id/preview', verifyToken, async (req, res) => {
     try {
         const { id } = req.params
         const params = req.body || {}
-        const page = parseInt(req.query.page) || 1
+        const page = parseInt(req.query.page) || 0 // 0-indexed for consistency with other routes? Or 1? Original was 1. 
+        // Wait, phase2b uses 0. Let's check original sql_dataset_routes logic:
+        // const start = (page - 1) * pageSize -> so original was 1-indexed.
+        // But phase2b uses 0-indexed offset = page * pageSize.
+        // I should stick to original behavior (1-indexed) OR change to 0-indexed to match. 
+        // Let's stick to input semantics but my helper uses 0-based index logically?
+        // My helper: const offset = page * pageSize. So it expects 0-based page index.
+        // If input is 1-based, I should pass page-1.
+
+        const inputPage = parseInt(req.query.page) || 1
+        const pageIndex = inputPage - 1
         const pageSize = parseInt(req.query.pageSize) || 100
+        const sortColumn = req.query.sortColumn || null
+        const sortDirection = req.query.sortDirection || 'ASC'
 
         const cacheKey = generateCacheKey(req)
         const cachedResult = getCache(cacheKey)
@@ -240,24 +257,44 @@ router.post('/api/datasets/sql/:id/preview', async (req, res) => {
         if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' })
 
         const dataset = result.rows[0]
-        const sql = substituteParameters(dataset.sql_text, params)
 
-        const qRes = await query(sql)
-        const allRows = qRes.rows
-
+        // SECURITY FIX: Use parameterized query execution
         let rows = []
-        let totalRows = allRows.length
+        let totalRows = 0
 
-        if (totalRows > 0) {
-            const start = (page - 1) * pageSize
-            const end = start + pageSize
-            rows = allRows.slice(start, end)
+        if (isSelectQuery(dataset.sql_text)) {
+            const countSql = buildCountQuery(dataset.sql_text)
+            const paginatedResult = buildPaginatedQuery(dataset.sql_text, pageIndex, pageSize, sortColumn, sortDirection)
+
+            if (countSql && paginatedResult) {
+                // Merge pagination params with user params
+                const mergedParams = {
+                    ...params,
+                    ...paginatedResult.params
+                }
+
+                const countRes = await executeParameterizedQuery(countSql, params)
+                totalRows = countRes.rows[0]?.total || 0
+
+                const dataRes = await executeParameterizedQuery(paginatedResult.sql, mergedParams)
+                rows = dataRes.rows
+            } else {
+                // Fallback (e.g. CTE)
+                const qRes = await executeParameterizedQuery(dataset.sql_text, params)
+                totalRows = qRes.rows.length
+                rows = qRes.rows.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize)
+            }
+        } else {
+            // Fallback for non-select
+            const qRes = await query(sql)
+            totalRows = qRes.rows.length
+            rows = qRes.rows.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize)
         }
 
         const responseData = {
             rows,
             totalRows,
-            page,
+            page: inputPage,
             pageSize,
             totalPages: Math.ceil(totalRows / pageSize)
         }

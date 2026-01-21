@@ -1,47 +1,36 @@
 import cron from 'node-cron'
-import fs from 'fs'
-import path from 'path'
-import { fileURLToPath } from 'url'
 import { sendEmail, generateReportEmail } from './email_service.mjs'
 import { generatePDF } from './pdf_service.mjs'
-import { runQuery } from './db.mjs'
-import { parseParameters, substituteParameters } from './parameter_parser.mjs'
-
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
-
-const dbDir = path.join(__dirname, 'db')
-const fScheduled = path.join(dbDir, 'scheduled_reports.json')
-const fExecutions = path.join(dbDir, 'report_executions.json')
-const fSaved = path.join(dbDir, 'saved_reports.json')
-const fDatasets = path.join(dbDir, 'sql_datasets.json')
-
-const readJSON = (fp) => { try { return JSON.parse(fs.readFileSync(fp, 'utf8')) } catch { return [] } }
-const writeJSON = (fp, obj) => fs.writeFileSync(fp, JSON.stringify(obj, null, 2), 'utf8')
+import { query } from './db/mssql_client.mjs'
+import { executeParameterizedQuery, executeStoredProcedure } from './db/safe_query_executor.mjs'
 
 const activeJobs = new Map()
 
-export function initScheduler() {
-    if (process.env.SCHEDULER_ENABLED !== 'true') {
-        console.log('Scheduler is disabled (SCHEDULER_ENABLED != true)')
+export async function initScheduler() {
+    // Default enabled unless explicitly disabled
+    if (process.env.SCHEDULER_ENABLED === 'false') {
+        console.log('Scheduler is disabled')
         return
     }
 
     console.log('Initializing Scheduler...')
-    const scheduledReports = readJSON(fScheduled)
+    try {
+        const result = await query('SELECT * FROM scheduled_reports WHERE is_active = 1')
+        const scheduledReports = result.rows || []
 
-    // Clear existing jobs
-    activeJobs.forEach(job => job.stop())
-    activeJobs.clear()
+        // Clear existing jobs
+        activeJobs.forEach(job => job.stop())
+        activeJobs.clear()
 
-    // Schedule active jobs
-    scheduledReports.forEach(job => {
-        if (job.is_active) {
+        // Schedule active jobs
+        scheduledReports.forEach(job => {
             scheduleReportJob(job)
-        }
-    })
+        })
 
-    console.log(`Scheduler started with ${activeJobs.size} active jobs`)
+        console.log(`Scheduler started with ${activeJobs.size} active jobs`)
+    } catch (error) {
+        console.error('Failed to initialize scheduler:', error)
+    }
 }
 
 export function scheduleReportJob(jobConfig) {
@@ -59,6 +48,11 @@ export function scheduleReportJob(jobConfig) {
         }
 
         const task = cron.schedule(jobConfig.schedule, () => {
+            // Pass fresh config or fetch fresh? 
+            // Best to fetch fresh config in execution to avoid stale data?
+            // But jobConfig has the ID.
+            // Let's pass jobConfig, and executeScheduledReport will handle lookup if needed.
+            // Actually, the original implementation passed jobConfig.
             executeScheduledReport(jobConfig)
         })
 
@@ -82,9 +76,9 @@ async function executeScheduledReport(jobConfig) {
     console.log(`Executing scheduled report ${jobConfig.report_id} (Job ${jobConfig.id})...`)
 
     try {
-        // 1. Load Report Definition
-        const reports = readJSON(fSaved)
-        const report = reports.find(r => String(r.id) === String(jobConfig.report_id))
+        // 1. Fetch Report Definition
+        const reportRes = await query('SELECT * FROM reports WHERE id = @p1', [jobConfig.report_id])
+        const report = reportRes.rows[0]
 
         if (!report) {
             throw new Error(`Report ${jobConfig.report_id} not found`)
@@ -92,56 +86,58 @@ async function executeScheduledReport(jobConfig) {
 
         // 2. Execute Data Fetching
         let data = []
-        let parameters = report.parameters || {}
-
-        // Merge job-specific parameters (e.g. dynamic dates) if any
-        // TODO: Add support for dynamic date parameters in jobConfig (e.g. "today", "yesterday")
+        let parameters = typeof report.params === 'string' ? JSON.parse(report.params) : (report.params || {})
 
         if (report.dataset_type === 'sql' || (report.dataset_id && String(report.dataset_id).startsWith('sql_'))) {
             // SQL Dataset
-            const datasets = readJSON(fDatasets)
-            const dataset = datasets.find(d => String(d.id) === String(report.dataset_id))
+            // Strip prefix if present
+            const dsId = String(report.dataset_id).replace(/^sql_/, '')
+            const dsRes = await query('SELECT sql_text FROM datasets WHERE id = @p1', [dsId])
 
-            if (!dataset) {
+            if (dsRes.rows.length === 0) {
                 throw new Error(`Dataset ${report.dataset_id} not found`)
             }
 
-            const sql = substituteParameters(dataset.sqlText, parameters)
-            const results = await runQuery(sql)
-            // SQL.js returns [{columns, values}], we need to convert to object array for charts
-            if (results && results.length > 0) {
-                const columns = results[0].columns
-                data = results[0].values.map(row => {
-                    const obj = {}
-                    columns.forEach((col, i) => obj[col] = row[i])
-                    return obj
-                })
-            }
+            const datasetSql = dsRes.rows[0].sql_text
+            console.log('Running SQL for scheduler (safe):', datasetSql)
+            const results = await executeParameterizedQuery(datasetSql, parameters)
+            data = results.rows || []
         } else {
-            // Stored Procedure or Mock
-            // Currently using runQuery locally might not support SPs if they are complex logic in API routes
-            // Reuse the same logic as API preview if possible.
-            // For Phase 4, assuming direct SQL execution or basic query
-            console.warn('Stored Procedure execution logging not fully implemented in Scheduler, attempting generic query if configured.')
+            // Legacy/SP logic
+            // For now assume generic query if proc implies SQL or fail gracefully
+            console.warn('Stored Procedure execution not fully implemented in Scheduler for non-SQL datasets.')
+            // Potentially call executeReport from phase2b_routes? 
+            // Circular dependency risk.
+            // Reuse logic:
+            if (report.proc) {
+                // Execute Safe Stored Procedure
+                const results = await executeStoredProcedure(report.proc, parameters)
+                data = results.recordset || []
+            }
         }
 
         if (!data || data.length === 0) {
             console.log(`No data found for report ${report.name}`)
-            // Proceed anyway to send "No Data" report?
         }
 
         // 3. Generate Output
+        // Need to parse visualization_config if string
+        let vizConfig = report.visualization_config
+        if (typeof vizConfig === 'string') {
+            try { vizConfig = JSON.parse(vizConfig) } catch { }
+        }
+
         const reportData = {
             name: report.title || report.name,
             description: report.description,
-            visualization_config: report.visualization_config,
+            visualization_config: vizConfig,
             data: data
         }
 
         let attachments = []
 
         if (jobConfig.format === 'pdf') {
-            const pdfBuffer = await generatePDF(reportData, report.visualization_config)
+            const pdfBuffer = await generatePDF(reportData, vizConfig)
             attachments.push({
                 filename: `${report.name.replace(/[^a-z0-9]/gi, '_')}_${executionId}.pdf`,
                 content: pdfBuffer
@@ -149,47 +145,50 @@ async function executeScheduledReport(jobConfig) {
         }
 
         // 4. Send Email
-        if (jobConfig.recipients && jobConfig.recipients.length > 0) {
+        let recipients = jobConfig.recipients
+        if (typeof recipients === 'string') {
+            try { recipients = JSON.parse(recipients) } catch { recipients = [recipients] }
+        }
+
+        if (recipients && recipients.length > 0) {
             const subject = jobConfig.subject || `Scheduled Report: ${report.name}`
             const html = generateReportEmail(report.name, new Date().toLocaleString(), attachments[0]?.filename || 'report')
 
-            await sendEmail(jobConfig.recipients, subject, html, attachments)
+            await sendEmail(recipients, subject, html, attachments)
         }
 
         // 5. Log Success
-        logExecution(jobConfig.id, 'success', null, jobConfig.recipients)
+        await logExecution(jobConfig.id, 'success', null, JSON.stringify(recipients))
         console.log(`Scheduled report ${jobConfig.id} executed successfully.`)
 
     } catch (error) {
         console.error(`Failed to execute scheduled report ${jobConfig.id}:`, error)
-        logExecution(jobConfig.id, 'failed', error.message, jobConfig.recipients)
+        await logExecution(jobConfig.id, 'failed', error.message, jobConfig.recipients)
     }
 }
 
-function logExecution(jobId, status, error, recipients) {
-    const history = readJSON(fExecutions)
-    history.unshift({
-        id: Date.now(),
-        scheduled_report_id: jobId,
-        executed_at: new Date().toISOString(),
-        status,
-        error: error || null,
-        recipients: recipients || []
-    })
-
-    // Keep last 1000 logs
-    if (history.length > 1000) history.length = 1000
-
-    writeJSON(fExecutions, history)
+async function logExecution(jobId, status, error, recipients) {
+    try {
+        await query(
+            `INSERT INTO report_executions (scheduled_report_id, status, error, recipients) 
+             VALUES (@p1, @p2, @p3, @p4)`,
+            [jobId, status, error, typeof recipients === 'string' ? recipients : JSON.stringify(recipients)]
+        )
+    } catch (e) {
+        console.error('Failed to log execution:', e)
+    }
 }
 
 // Manually run a job immediately
 export async function runJobNow(jobId) {
-    const scheduledReports = readJSON(fScheduled)
-    const job = scheduledReports.find(j => String(j.id) === String(jobId))
-    if (job) {
-        await executeScheduledReport(job)
-        return true
+    try {
+        const res = await query('SELECT * FROM scheduled_reports WHERE id = @p1', [jobId])
+        if (res.rows.length > 0) {
+            await executeScheduledReport(res.rows[0])
+            return true
+        }
+    } catch (e) {
+        console.error(e)
     }
     return false
 }
