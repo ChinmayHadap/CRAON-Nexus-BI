@@ -18,7 +18,9 @@ CREATE TABLE users (
     role NVARCHAR(50) DEFAULT 'Viewer',
     created_at DATETIME DEFAULT GETDATE(),
     last_login DATETIME,
-    is_active BIT DEFAULT 1
+    is_active BIT DEFAULT 1,
+    failed_login_attempts INT DEFAULT 0 NOT NULL,
+    locked_until DATETIME NULL
 );
 
 -- Folders

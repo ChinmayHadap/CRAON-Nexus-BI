@@ -28,8 +28,9 @@ export function AuthProvider({ children }) {
             })
 
             if (response.ok) {
-                const userData = await response.json()
-                setUser(userData)
+                const responseData = await response.json()
+                const userData = responseData.data || responseData
+                setUser(userData.user || userData)
             } else {
                 // Invalid token
                 logout()
@@ -56,9 +57,18 @@ export function AuthProvider({ children }) {
             }
 
             const data = await response.json()
-            setToken(data.token)
-            setUser(data.user)
-            localStorage.setItem('auth_token', data.token)
+            // API returns { success: true, data: { token, user } }
+            // If data.data exists, use it. Otherwise assume payload is direct (legacy support)
+            const payload = data.data || data
+
+            if (!payload.token || !payload.user) {
+                console.error('Invalid login response:', data)
+                throw new Error('Invalid server response')
+            }
+
+            setToken(payload.token)
+            setUser(payload.user)
+            localStorage.setItem('auth_token', payload.token)
             return { success: true }
         } catch (error) {
             return { success: false, error: error.message }

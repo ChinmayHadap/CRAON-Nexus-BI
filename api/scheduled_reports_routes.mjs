@@ -1,3 +1,4 @@
+import { logger, logError } from './logger.mjs';
 import express from 'express'
 import { verifyToken, requireRole } from './auth_middleware.mjs'
 import { scheduleReportJob, removeJob, runJobNow } from './scheduler.mjs'
@@ -5,6 +6,9 @@ import { generatePDF } from './pdf_service.mjs'
 import { sendEmail, generateReportEmail } from './email_service.mjs'
 import { executeParameterizedQuery, executeStoredProcedure } from './db/safe_query_executor.mjs'
 import { query } from './db/mssql_client.mjs'
+import { AppError } from './enhanced_error_handler.mjs'
+import { logAudit, extractAuditContext } from '../../backend/services/audit_service.mjs';
+import { notifyScheduledJob } from '../../backend/services/notification_service.mjs';
 
 const router = express.Router()
 router.use(express.json())
@@ -55,7 +59,7 @@ async function fetchReportData(reportId, params) {
 }
 
 // POST /api/reports/export/pdf - Generate PDF
-router.post('/api/reports/export/pdf', verifyToken, async (req, res) => {
+router.post('/api/reports/export/pdf', verifyToken, async (req, res, next) => {
     try {
         const { report_id, parameters } = req.body
         const reportData = await fetchReportData(report_id, parameters)
@@ -66,13 +70,13 @@ router.post('/api/reports/export/pdf', verifyToken, async (req, res) => {
         res.setHeader('Content-Disposition', `attachment; filename="${reportData.name}.pdf"`)
         res.send(pdfBuffer)
     } catch (error) {
-        console.error('PDF Export Error:', error)
-        res.status(500).json({ error: error.message })
+        logError(error, { jobId: req.params.id }, 'PDF Export Error')
+        next(error);
     }
 })
 
 // POST /api/reports/email - Email Report
-router.post('/api/reports/email', verifyToken, async (req, res) => {
+router.post('/api/reports/email', verifyToken, async (req, res, next) => {
     try {
         const { report_id, parameters, recipients, format } = req.body
         const reportData = await fetchReportData(report_id, parameters)
@@ -86,34 +90,34 @@ router.post('/api/reports/email', verifyToken, async (req, res) => {
             [{ filename: `${reportData.name}.pdf`, content: pdfBuffer }]
         )
 
-        res.json({ success: true, message: 'Email sent successfully' })
+        res.sendSuccess(null, { message: 'Email sent successfully' });
     } catch (error) {
-        console.error('Email Error:', error)
-        res.status(500).json({ error: error.message })
+        logError(error, { jobId: req.params.id }, 'Email Error')
+        next(error);
     }
 })
 
 // GET /api/scheduled-reports
-router.get('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
+router.get('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), async (req, res, next) => {
     try {
         const jobsRes = await query('SELECT * FROM scheduled_reports ORDER BY created_at DESC')
         const jobs = jobsRes.rows.map(job => ({
             ...job,
             recipients: safeJsonParse(job.recipients, [])
         }))
-        res.json(jobs)
+        res.sendSuccess(jobs);
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // POST /api/scheduled-reports
-router.post('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
+router.post('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Developer']), async (req, res, next) => {
     try {
         const { report_id, schedule, schedule_description, format, recipients, subject, is_active } = req.body
 
         if (!report_id || !schedule || !recipients) {
-            return res.status(400).json({ error: 'Missing required fields' })
+            throw new AppError('VALIDATION_ERROR', 'Missing required fields');
         }
 
         const recipientsJson = JSON.stringify(Array.isArray(recipients) ? recipients : [recipients])
@@ -140,21 +144,30 @@ router.post('/api/scheduled-reports', verifyToken, requireRole(['Admin', 'Develo
         // Activate schedule
         scheduleReportJob(newJob)
 
-        res.status(201).json(newJob)
+        // Audit: Log scheduled job creation
+        await logAudit({
+            eventType: 'CREATE',
+            entityType: 'scheduled_job',
+            entityId: newJob.id,
+            description: `Created scheduled report: ${newJob.subject || 'Untitled'} (${newJob.schedule})`,
+            changes: { after: newJob }
+        }, extractAuditContext(req));
+
+        res.sendCreated(newJob, 'Scheduled report created successfully');
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // PUT /api/scheduled-reports/:id
-router.put('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
+router.put('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), async (req, res, next) => {
     try {
         const { id } = req.params
         const updates = req.body
 
         // Verify exists
         const check = await query('SELECT * FROM scheduled_reports WHERE id = @p1', [id])
-        if (check.rows.length === 0) return res.status(404).json({ error: 'Job not found' })
+        if (check.rows.length === 0) throw new AppError('NOT_FOUND', 'Job not found');
 
         const current = check.rows[0]
 
@@ -190,16 +203,32 @@ router.put('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Dev
         // Refresh schedule
         scheduleReportJob(updatedJob)
 
-        res.json(updatedJob)
+        // Audit: Log scheduled job update
+        await logAudit({
+            eventType: 'UPDATE',
+            entityType: 'scheduled_job',
+            entityId: parseInt(id),
+            description: `Updated scheduled report: ${updatedJob.subject || 'Untitled'}`,
+            changes: {
+                before: { schedule: current.schedule, is_active: current.is_active },
+                after: { schedule: updatedJob.schedule, is_active: updatedJob.is_active }
+            }
+        }, extractAuditContext(req));
+
+        res.sendSuccess(updatedJob);
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // DELETE /api/scheduled-reports/:id
-router.delete('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
+router.delete('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', 'Developer']), async (req, res, next) => {
     try {
         const { id } = req.params
+
+        // Get scheduled job before deletion for audit log
+        const jobRes = await query('SELECT * FROM scheduled_reports WHERE id = @p1', [id])
+        const job = jobRes.rows[0];
 
         // Delete executions first? Or Cascade? migration didn't set cascade.
         // Manually delete history
@@ -209,30 +238,56 @@ router.delete('/api/scheduled-reports/:id', verifyToken, requireRole(['Admin', '
         // Stop job
         removeJob(id)
 
-        res.json({ message: 'Job deleted' })
+        // Audit: Log scheduled job deletion
+        if (job) {
+            await logAudit({
+                eventType: 'DELETE',
+                entityType: 'scheduled_job',
+                entityId: parseInt(id),
+                description: `Deleted scheduled report: ${job.subject || 'Untitled'}`,
+                changes: { before: job }
+            }, extractAuditContext(req));
+        }
+
+        res.sendSuccess(null, { message: 'Scheduled report deleted successfully' });
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // POST /api/scheduled-reports/:id/run
-router.post('/api/scheduled-reports/:id/run', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
+router.post('/api/scheduled-reports/:id/run', verifyToken, requireRole(['Admin', 'Developer']), async (req, res, next) => {
     try {
         const { id } = req.params
         const success = await runJobNow(id)
 
         if (success) {
-            res.json({ message: 'Job executed successfully' })
+            // Notify user of manual execution (non-blocking)
+            const jobRes = await query('SELECT * FROM scheduled_reports WHERE id = @p1', [id])
+            const job = jobRes.rows[0];
+            if (job && job.created_by) {
+                notifyScheduledJob(
+                    job.created_by,
+                    job.id,
+                    job.subject || 'Scheduled Report',
+                    'success',
+                    'Manual execution completed'
+                ).catch(err => {
+                    logger.warn('Failed to send notification', { error: err.message, jobId: id });
+                });
+            }
+
+            res.sendSuccess(null, { message: 'Job executed successfully' });
         } else {
-            res.status(404).json({ error: 'Job not found' })
+            throw new AppError('NOT_FOUND', 'Job not found');
         }
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // GET /api/scheduled-reports/:id/history
-router.get('/api/scheduled-reports/:id/history', verifyToken, requireRole(['Admin', 'Developer']), async (req, res) => {
+router.get('/api/scheduled-reports/:id/history', verifyToken, requireRole(['Admin', 'Developer']), async (req, res, next) => {
     try {
         const { id } = req.params
         const historyRes = await query('SELECT * FROM report_executions WHERE scheduled_report_id = @p1 ORDER BY executed_at DESC', [id])
@@ -240,9 +295,9 @@ router.get('/api/scheduled-reports/:id/history', verifyToken, requireRole(['Admi
             ...h,
             recipients: safeJsonParse(h.recipients, [])
         }))
-        res.json(history)
+        res.sendSuccess(history);
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 

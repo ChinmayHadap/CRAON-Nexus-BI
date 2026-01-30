@@ -1,22 +1,23 @@
 import { useState } from 'react'
+import { useAuth } from '../context/AuthContext'
+import { useNavigate } from 'react-router-dom'
 import { SQLEditor } from '../components/SQLEditor'
 import { ParameterDetector } from '../components/ParameterDetector'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:4000'
-
 const SAMPLE_SQL = `SELECT 
-  DocDate,
-  DocNum,
-  CardName,
-  BranchCode,
-  DocTotal
-FROM rpt.SalesRegister
-WHERE DocDate >= @FromDate
-  AND DocDate <= @ToDate
-  AND BranchCode = @Branch
-ORDER BY DocDate DESC`
+  status as Status,
+  COUNT(*) as ExecutionCount
+FROM dbo.report_executions
+WHERE executed_at >= @FromDate 
+  AND executed_at <= @ToDate
+GROUP BY status
+ORDER BY ExecutionCount DESC`
+
 
 export default function CreateDatasetSQL() {
+    const { token } = useAuth()
+    const navigate = useNavigate()
     const [sqlText, setSqlText] = useState(SAMPLE_SQL)
     const [name, setName] = useState('')
     const [description, setDescription] = useState('')
@@ -26,6 +27,24 @@ export default function CreateDatasetSQL() {
     const [loading, setLoading] = useState(false)
     const [previewLoading, setPreviewLoading] = useState(false)
     const [error, setError] = useState(null)
+    const [availableDbs, setAvailableDbs] = useState([])
+
+    useState(() => {
+        // Fetch databases list
+        const fetchDbs = async () => {
+            try {
+                const headers = { Authorization: `Bearer ${token}` }
+                const res = await fetch(`${API_BASE}/api/meta/databases`, { headers })
+                if (res.ok) {
+                    const data = await res.json()
+                    setAvailableDbs(data.data || [])
+                }
+            } catch (e) {
+                console.error('Failed to fetch databases', e)
+            }
+        }
+        if (token) fetchDbs()
+    }, [token])
 
     const handleDetectParameters = async () => {
         setLoading(true)
@@ -33,23 +52,26 @@ export default function CreateDatasetSQL() {
         setValidationResult(null)
 
         try {
+            // F-011: Use Authorization header from stored token instead of hardcoded roles
+            const headers = { 'Content-Type': 'application/json' }
+            if (token) headers['Authorization'] = `Bearer ${token}`
+
             const response = await fetch(`${API_BASE}/api/datasets/sql/validate`, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-user-roles': 'Admin,Developer'
-                },
+                headers,
                 body: JSON.stringify({ sqlText })
             })
 
             const data = await response.json()
 
             if (response.ok && data.valid) {
-                setParameters(data.parameters || [])
-                setValidationResult({ valid: true, message: data.message })
+                const payload = data.data || data
+                setParameters(payload.parameters || [])
+                setValidationResult({ valid: true, message: payload.message })
             } else {
-                setError(data.error || 'Validation failed')
-                setValidationResult({ valid: false, error: data.error })
+                const errMsg = data.error?.message || data.error || 'Validation failed'
+                setError(errMsg)
+                setValidationResult({ valid: false, error: errMsg })
             }
         } catch (err) {
             setError('Failed to validate SQL: ' + err.message)
@@ -66,22 +88,24 @@ export default function CreateDatasetSQL() {
         setPreviewData(null)
 
         try {
+            // F-011: Use Authorization header from stored token
+            const headers = { 'Content-Type': 'application/json' }
+            if (token) headers['Authorization'] = `Bearer ${token}`
+
             const response = await fetch(`${API_BASE}/api/datasets/sql/preview-adhoc`, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-user-roles': 'Admin,Developer'
-                },
+                headers,
                 body: JSON.stringify({ sqlText, parameters })
             })
 
             const data = await response.json()
 
             if (response.ok) {
-                setPreviewData(data)
-                if (data.message) alert(data.message)
+                const payload = data.data || data
+                setPreviewData(payload)
+                if (payload.message) alert(payload.message)
             } else {
-                setError(data.error || 'Preview failed')
+                setError(data.error?.message || data.error || 'Preview failed')
             }
         } catch (err) {
             setError('Failed to preview: ' + err.message)
@@ -90,7 +114,7 @@ export default function CreateDatasetSQL() {
         }
     }
 
-    const handleSave = async () => {
+    const handleSave = async (intent = 'save') => {
         if (!name.trim()) {
             alert('Please enter a dataset name')
             return
@@ -105,12 +129,13 @@ export default function CreateDatasetSQL() {
         setError(null)
 
         try {
+            // F-011: Use Authorization header from stored token
+            const headers = { 'Content-Type': 'application/json' }
+            if (token) headers['Authorization'] = `Bearer ${token}`
+
             const response = await fetch(`${API_BASE}/api/datasets/sql`, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-user-roles': 'Admin,Developer'
-                },
+                headers,
                 body: JSON.stringify({
                     name,
                     description,
@@ -122,17 +147,31 @@ export default function CreateDatasetSQL() {
             const data = await response.json()
 
             if (response.ok) {
-                alert('✅ SQL Dataset created successfully!')
-                // Reset form
-                setName('')
-                setDescription('')
-                setSqlText(SAMPLE_SQL)
-                setParameters([])
-                setValidationResult(null)
-                setPreviewData(null) // Clear preview data on successful save
+                const payload = data.data || data
+                if (intent === 'build') {
+                    alert('✅ Dataset created! Redirecting to report builder...')
+                    // Redirect to wizard with ID
+                    const newId = payload.dataset?.id
+                    if (newId) {
+                        navigate(`/reports/create?datasetId=${newId}`)
+                    } else {
+                        // Fallback if ID missing (shouldn't happen)
+                        navigate('/reports/create')
+                    }
+                } else {
+                    alert('✅ SQL Dataset created successfully!')
+                    // Reset form
+                    setName('')
+                    setDescription('')
+                    setSqlText(SAMPLE_SQL)
+                    setParameters([])
+                    setValidationResult(null)
+                    setPreviewData(null) // Clear preview data on successful save
+                }
             } else {
-                setError(data.error || 'Failed to create dataset')
-                alert('Error: ' + (data.error || 'Failed to create dataset'))
+                const errMsg = data.error?.message || data.error || 'Failed to create dataset'
+                setError(errMsg)
+                alert('Error: ' + errMsg)
             }
         } catch (err) {
             setError('Failed to save dataset: ' + err.message)
@@ -174,7 +213,12 @@ export default function CreateDatasetSQL() {
 
                 <div className="mt-3 text-xs text-gray-500 space-y-1">
                     <p>💡 Use <code className="bg-gray-200 px-1 rounded">@ParameterName</code> syntax for parameters (e.g., @FromDate, @Branch)</p>
-                    <p>✓ Only SELECT statements allowed | ✓ Must use rpt.* or vw.* schema</p>
+                    <p>✓ Only SELECT statements allowed | ✓ Must use 3-part naming for other databases: <code>[DBName].[Schema].[Table]</code></p>
+
+                    <div className="mt-2 text-gray-400">
+                        <strong>Available Databases: </strong>
+                        <span className="italic">{availableDbs.length > 0 ? availableDbs.join(', ') : 'Loading...'}</span>
+                    </div>
                 </div>
 
                 {/* Validation Result */}
@@ -312,11 +356,19 @@ export default function CreateDatasetSQL() {
                 </button>
 
                 <button
-                    onClick={handleSave}
+                    onClick={() => handleSave('save')}
                     disabled={loading || !name.trim() || !sqlText.trim()}
                     className="bg-green-600 text-white px-6 py-2 rounded hover:bg-green-700 disabled:bg-gray-300 disabled:cursor-not-allowed flex items-center gap-2"
                 >
                     {loading ? '⏳ Saving...' : '💾 Save Dataset'}
+                </button>
+
+                <button
+                    onClick={() => handleSave('build')}
+                    disabled={loading || !name.trim() || !sqlText.trim()}
+                    className="bg-purple-600 text-white px-6 py-2 rounded hover:bg-purple-700 disabled:bg-gray-300 disabled:cursor-not-allowed flex items-center gap-2"
+                >
+                    {loading ? '⏳...' : '🚀 Save & Build Report'}
                 </button>
             </div>
         </div>

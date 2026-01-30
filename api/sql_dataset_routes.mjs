@@ -5,10 +5,21 @@ import { fileURLToPath } from 'url'
 import { validateSQL } from './sql_validator.mjs'
 import { parseParameters, substituteParameters } from './parameter_parser.mjs'
 import { query } from './db/mssql_client.mjs'
-import { getCache, setCache, generateCacheKey } from './cache_service.mjs'
+import {
+    getCache,
+    setCache,
+    generateCacheKey,
+    generateDatasetsCacheKey,
+    generateDatasetCacheKey,
+    invalidateDatasetsCache,
+    invalidateDatasetCache,
+    CACHE_TTL
+} from './cache_service.mjs'
 import { verifyToken } from './auth_middleware.mjs'
 import { buildPaginatedQuery, buildCountQuery, isSelectQuery } from './sql_utils.mjs'
-import { executeParameterizedQuery } from './db/safe_query_executor.mjs'
+import { executeParameterizedQuery, QUERY_CONFIG } from './db/safe_query_executor.mjs'
+import { AppError } from './enhanced_error_handler.mjs'
+import { logAudit, extractAuditContext } from '../../backend/services/audit_service.mjs';
 
 const router = express.Router()
 router.use(express.json())
@@ -35,9 +46,7 @@ function requireAdminOrDeveloper(req, res, next) {
     const userRole = req.user?.role || ''
 
     if (userRole !== 'Admin' && userRole !== 'Developer' && userRole !== 'Finance') {
-        return res.status(403).json({
-            error: 'Access denied. Admin or Developer role required for SQL dataset creation.'
-        })
+        throw new AppError('FORBIDDEN', 'Access denied. Admin or Developer role required for SQL dataset creation.');
     }
     next()
 }
@@ -47,30 +56,39 @@ function requireAdminOrDeveloper(req, res, next) {
 //====================================================================
 
 // POST /api/datasets/sql/validate
-router.post('/api/datasets/sql/validate', verifyToken, requireAdminOrDeveloper, (req, res) => {
+router.post('/api/datasets/sql/validate', verifyToken, requireAdminOrDeveloper, (req, res, next) => {
     try {
         const { sqlText } = req.body || {}
-        if (!sqlText) return res.status(400).json({ error: 'sqlText is required' })
+        if (!sqlText) throw new AppError('VALIDATION_ERROR', 'sqlText is required');
 
         const validation = validateSQL(sqlText)
-        if (!validation.valid) return res.status(400).json({ valid: false, error: validation.error })
+        if (!validation.valid) throw new AppError('VALIDATION_ERROR', validation.error);
 
         const parameters = parseParameters(sqlText)
-        res.json({ valid: true, message: validation.message, parameters, parameterCount: parameters.length })
+        // Frontend expects { valid: true, data: { ... } } format
+        res.json({
+            valid: true,
+            data: {
+                valid: true,
+                message: validation.message,
+                parameters,
+                parameterCount: parameters.length
+            }
+        });
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // POST /api/datasets/sql - Create new SQL dataset
-router.post('/api/datasets/sql', verifyToken, requireAdminOrDeveloper, async (req, res) => {
+router.post('/api/datasets/sql', verifyToken, requireAdminOrDeveloper, async (req, res, next) => {
     try {
         const { name, description, sqlText, parameters, tags } = req.body || {}
 
-        if (!name || !sqlText) return res.status(400).json({ error: 'name and sqlText are required' })
+        if (!name || !sqlText) throw new AppError('VALIDATION_ERROR', 'name and sqlText are required');
 
         const validation = validateSQL(sqlText)
-        if (!validation.valid) return res.status(400).json({ error: validation.error })
+        if (!validation.valid) throw new AppError('VALIDATION_ERROR', validation.error);
 
         const finalParameters = parameters || parseParameters(sqlText)
         const config = JSON.stringify({ parameters: finalParameters, tags: tags || [] })
@@ -83,42 +101,145 @@ router.post('/api/datasets/sql', verifyToken, requireAdminOrDeveloper, async (re
         )
 
         const d = result.rows[0]
-        res.json({
-            success: true,
-            dataset: {
-                ...d,
-                sqlText: d.sql_text,
-                parameters: finalParameters
-            },
-            message: 'SQL dataset created successfully'
-        })
+
+        // Invalidate datasets cache after creating new dataset
+        invalidateDatasetsCache()
+
+        const newDataset = {
+            ...d,
+            sqlText: d.sql_text,
+            parameters: finalParameters
+        };
+
+        // Audit: Log dataset creation
+        await logAudit({
+            eventType: 'CREATE',
+            entityType: 'dataset',
+            entityId: d.id,
+            description: `Created SQL dataset: ${d.name}`,
+            changes: { after: newDataset }
+        }, extractAuditContext(req));
+
+        res.sendCreated(newDataset, 'SQL dataset created successfully');
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // GET /api/datasets/sql - List all SQL datasets
-router.get('/api/datasets/sql', verifyToken, requireAdminOrDeveloper, async (req, res) => {
+router.get('/api/datasets/sql', verifyToken, requireAdminOrDeveloper, async (req, res, next) => {
     try {
-        const result = await query('SELECT * FROM datasets WHERE type = \'sql\' ORDER BY created_at DESC')
+        // Check if client requests pagination (backward compatibility)
+        const usePagination = req.query.page !== undefined || req.query.pageSize !== undefined;
+
+        // Parse pagination parameters
+        const page = parseInt(req.query.page) || 0;
+        const pageSize = parseInt(req.query.pageSize) || 100; // default 100 datasets
+        const sortColumn = req.query.sortColumn || 'created_at';
+        const sortDirection = req.query.sortDirection || 'DESC';
+
+        const cacheKey = generateDatasetsCacheKey() + `_${page}_${pageSize}_${sortColumn}_${sortDirection}`;
+
+        // Check cache first
+        const cached = getCache(cacheKey);
+        if (cached) {
+            // Use backward compatible response
+            return res.sendBackwardCompatible(usePagination ? cached : cached.data || cached);
+        }
+
+        // Build paginated query for datasets
+        const baseQuery = 'SELECT * FROM datasets WHERE type = \'sql\'';
+        const paginatedQuery = buildPaginatedQuery(
+            baseQuery,
+            page,
+            pageSize,
+            sortColumn,
+            sortDirection
+        );
+
+        // Execute query with timeout and result limit
+        const result = await executeParameterizedQuery(
+            paginatedQuery.sql,
+            paginatedQuery.params,
+            {
+                timeout: QUERY_CONFIG.SHORT_TIMEOUT, // 10 seconds for simple lookup
+                maxRows: QUERY_CONFIG.LOOKUP_MAX_ROWS + pageSize, // Allow page + buffer
+                metrics: true
+            }
+        );
+
+        // Get total count for pagination metadata
+        const countQuery = buildCountQuery(baseQuery);
+        const countResult = await executeParameterizedQuery(
+            countQuery.sql,
+            countQuery.params,
+            { timeout: QUERY_CONFIG.SHORT_TIMEOUT, metrics: false }
+        );
+        const totalCount = countResult.rows[0]?.total || 0;
+
+        // Transform dataset rows
         const datasets = result.rows.map(d => ({
             ...d,
             sqlText: d.sql_text,
             parameters: typeof d.config === 'string' ? (JSON.parse(d.config).parameters || []) : []
-        }))
-        res.json(datasets)
+        }));
+
+        // Build response with pagination metadata
+        const response = {
+            data: datasets,
+            pagination: {
+                page,
+                pageSize,
+                totalCount,
+                totalPages: Math.ceil(totalCount / pageSize),
+                hasMore: (page + 1) * pageSize < totalCount
+            },
+            performance: {
+                executionTime: result.executionTime,
+                rowCount: result.rowCount
+            }
+        };
+
+        // Cache the result
+        setCache(cacheKey, response, CACHE_TTL.DATASETS);
+
+        // Return with backward compatibility - uses standard format or legacy based on client
+        if (usePagination) {
+            // Paginated response with metadata
+            res.sendPaginated(datasets, response.pagination);
+        } else {
+            // Legacy format: just the array
+            res.sendBackwardCompatible(datasets);
+        }
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);;
     }
 })
 
 // GET /api/datasets/sql/:id - Get SQL dataset by ID
-router.get('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res) => {
+router.get('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res, next) => {
     try {
-        const { id } = req.params
-        const result = await query('SELECT * FROM datasets WHERE id = @p1', [id])
+        const { id } = req.params;
+        const cacheKey = generateDatasetCacheKey(id);
 
-        if (result.rows.length === 0) return res.status(404).json({ error: 'SQL dataset not found' })
+        // Check cache first
+        const cached = getCache(cacheKey);
+        if (cached) {
+            return res.sendSuccess(cached);
+        }
+
+        // Execute query with timeout
+        const result = await executeParameterizedQuery(
+            'SELECT * FROM datasets WHERE id = @p1',
+            { p1: id },
+            {
+                timeout: QUERY_CONFIG.SHORT_TIMEOUT, // 10 seconds
+                maxRows: 1, // Only expecting one row
+                metrics: true
+            }
+        );
+
+        if (result.rows.length === 0) throw new AppError('NOT_FOUND', 'SQL dataset not found');
 
         const d = result.rows[0]
         const dataset = {
@@ -126,21 +247,25 @@ router.get('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async 
             sqlText: d.sql_text,
             parameters: typeof d.config === 'string' ? (JSON.parse(d.config).parameters || []) : []
         }
-        res.json(dataset)
+
+        // Cache the result
+        setCache(cacheKey, dataset, CACHE_TTL.DATASETS)
+
+        res.sendSuccess(dataset);
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // PUT /api/datasets/sql/:id
-router.put('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res) => {
+router.put('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res, next) => {
     try {
         const { id } = req.params
         const { name, description, sqlText, parameters, tags } = req.body || {}
 
         // Check exists
         const check = await query('SELECT id FROM datasets WHERE id = @p1', [id])
-        if (check.rows.length === 0) return res.status(404).json({ error: 'Not found' })
+        if (check.rows.length === 0) throw new AppError('NOT_FOUND', 'Dataset not found');
 
         // Simple validation if sqlText provided
         if (sqlText) {
@@ -171,31 +296,69 @@ router.put('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async 
         `, [name, sqlText, configStr, id])
 
         const updated = await query('SELECT * FROM datasets WHERE id = @p1', [id])
-        res.json(updated.rows[0])
+        const updatedDataset = updated.rows[0];
+
+        // Audit: Log dataset update
+        const oldDataset = check.rows[0];
+        await logAudit({
+            eventType: 'UPDATE',
+            entityType: 'dataset',
+            entityId: parseInt(id),
+            description: `Updated SQL dataset: ${updatedDataset.name || oldDataset.name}`,
+            changes: {
+                before: { name: oldDataset.name, sql_text: oldDataset.sql_text },
+                after: { name: updatedDataset.name, sql_text: updatedDataset.sql_text }
+            }
+        }, extractAuditContext(req));
+
+        // Invalidate dataset cache after updating
+        invalidateDatasetCache(id)
+
+        res.sendSuccess(updatedDataset);
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // DELETE /api/datasets/sql/:id
-router.delete('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res) => {
+router.delete('/api/datasets/sql/:id', verifyToken, requireAdminOrDeveloper, async (req, res, next) => {
     try {
         const { id } = req.params
+
+        // Get dataset before deletion for audit log
+        const datasetRes = await query('SELECT * FROM datasets WHERE id = @p1', [id])
+        const dataset = datasetRes.rows[0];
+
         await query('DELETE FROM datasets WHERE id = @p1', [id])
-        res.json({ success: true, message: 'Deleted' })
+
+        // Audit: Log dataset deletion
+        if (dataset) {
+            await logAudit({
+                eventType: 'DELETE',
+                entityType: 'dataset',
+                entityId: parseInt(id),
+                description: `Deleted SQL dataset: ${dataset.name}`,
+                changes: { before: dataset }
+            }, extractAuditContext(req));
+        }
+
+        // Invalidate dataset cache after deleting
+        invalidateDatasetCache(id)
+
+        res.sendSuccess(null, { message: 'Dataset deleted successfully' });
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // POST /api/datasets/sql/preview-adhoc
-router.post('/api/datasets/sql/preview-adhoc', verifyToken, requireAdminOrDeveloper, async (req, res) => {
+router.post('/api/datasets/sql/preview-adhoc', verifyToken, requireAdminOrDeveloper, async (req, res, next) => {
     try {
         const { sqlText, parameters } = req.body || {}
-        if (!sqlText) return res.status(400).json({ error: 'sqlText is required' })
+        if (!sqlText) throw new AppError('VALIDATION_ERROR', 'sqlText is required');
 
         const validation = validateSQL(sqlText)
-        if (!validation.valid) return res.status(400).json({ error: validation.error })
+        if (!validation.valid) throw new AppError('VALIDATION_ERROR', validation.error);
 
         const paramValues = {}
         if (parameters && Array.isArray(parameters)) {
@@ -216,21 +379,20 @@ router.post('/api/datasets/sql/preview-adhoc', verifyToken, requireAdminOrDevelo
             error = err.message
         }
 
-        res.json({
-            success: true,
+        res.sendSuccess({
             executableSQL, // For preview/debugging only
             rows,
             rowCount: rows.length,
             columns: rows.length > 0 ? Object.keys(rows[0]) : [],
             error
-        })
+        });
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 
 // POST /api/datasets/sql/:id/preview
-router.post('/api/datasets/sql/:id/preview', verifyToken, async (req, res) => {
+router.post('/api/datasets/sql/:id/preview', verifyToken, async (req, res, next) => {
     try {
         const { id } = req.params
         const params = req.body || {}
@@ -251,10 +413,10 @@ router.post('/api/datasets/sql/:id/preview', verifyToken, async (req, res) => {
 
         const cacheKey = generateCacheKey(req)
         const cachedResult = getCache(cacheKey)
-        if (cachedResult) return res.json(cachedResult)
+        if (cachedResult) return res.sendSuccess(cachedResult);
 
         const result = await query('SELECT * FROM datasets WHERE id = @p1', [id])
-        if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' })
+        if (result.rows.length === 0) throw new AppError('NOT_FOUND', 'Dataset not found');
 
         const dataset = result.rows[0]
 
@@ -300,9 +462,9 @@ router.post('/api/datasets/sql/:id/preview', verifyToken, async (req, res) => {
         }
 
         setCache(cacheKey, responseData, 300)
-        res.json(responseData)
+        res.sendSuccess(responseData);
     } catch (error) {
-        res.status(500).json({ error: error.message })
+        next(error);
     }
 })
 

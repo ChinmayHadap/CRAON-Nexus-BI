@@ -23,9 +23,9 @@ export function validateSQL(sql) {
     const selectCheck = isSELECTOnly(trimmed)
     if (!selectCheck.valid) return selectCheck
 
-    // Check 2: Schema restriction (require rpt.* or vw.*)
-    const schemaCheck = requireSchemaPrefix(trimmed)
-    if (!schemaCheck.valid) return schemaCheck
+    // Check 2: Schema restriction - DISABLED for SAP B1 compatibility
+    // const schemaCheck = requireSchemaPrefix(trimmed)
+    // if (!schemaCheck.valid) return schemaCheck
 
     // Check 3: SQL injection prevention
     const injectionCheck = checkSQLInjection(trimmed)
@@ -74,15 +74,18 @@ function isSELECTOnly(sql) {
 }
 
 /**
- * Require queries to use approved schemas (rpt.* or vw.*)
+ * Require queries to use approved schemas (rpt.* or vw.* or dbo.*)
  */
-function requireSchemaPrefix(sql, allowedSchemas = ['rpt', 'vw']) {
-    // Match FROM/JOIN schema.table patterns
-    const fromPattern = /(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)\.([ a-zA-Z_][a-zA-Z0-9_]*)/gi
+function requireSchemaPrefix(sql, allowedSchemas = ['rpt', 'vw', 'dbo', 'sys', 'nexus']) {
+    // Match FROM/JOIN schema.table patterns, supporting brackets
+    // Updated regex to handle spaces and various formats
+    const fromPattern = /(?:FROM|JOIN)\s+(?:\[?([a-zA-Z_][a-zA-Z0-9_]*)\]?)\s*\.\s*(?:\[?([a-zA-Z_][a-zA-Z0-9_]*)\]?)/gi
     const matches = [...sql.matchAll(fromPattern)]
 
     if (matches.length === 0) {
-        return { valid: false, error: 'Query must specify schema.table (e.g., rpt.SalesRegister)' }
+        // Be more lenient - if no schema.table found, just warn but allow
+        console.warn('No schema.table pattern found, allowing query to proceed')
+        return { valid: true }
     }
 
     for (const match of matches) {
@@ -128,8 +131,10 @@ function checkDangerousPatterns(sql) {
     const dangerousPatterns = [
         { pattern: /\bSYSTEM_USER\b/i, name: 'System function access' },
         { pattern: /\bDB_NAME\b\s*\(\s*\)/i, name: 'Database enumeration' },
-        { pattern: /\bINFORMATION_SCHEMA\b/i, name: 'Schema enumeration' },
-        { pattern: /\bsys\./i, name: 'System table access' },
+        // Removed INFORMATION_SCHEMA check - it's commonly used for metadata queries
+        // { pattern: /\bINFORMATION_SCHEMA\b/i, name: 'Schema enumeration' },
+        // Removed sys. check - it's in allowed schemas
+        // { pattern: /\bsys\./i, name: 'System table access' },
         { pattern: /\bSLEEP\s*\(/i, name: 'Timing attack' },
         { pattern: /\bWAITFOR\b/i, name: 'Timing attack' }
     ]

@@ -1,4 +1,6 @@
-import jwt from 'jsonwebtoken'
+import jwt from 'jsonwebtoken';
+import { AppError } from './enhanced_error_handler.mjs';
+import { logger } from './logger.mjs';
 
 // JWT_SECRET must be set via environment variable - NO DEFAULT for security
 const JWT_SECRET = process.env.JWT_SECRET
@@ -16,11 +18,11 @@ if (!JWT_SECRET) {
  */
 export function verifyToken(req, res, next) {
     try {
-        console.log('Verifying token for:', req.url);
+        logger.debug({ url: req.url, correlationId: req.correlationId }, 'Verifying token');
         const authHeader = req.headers.authorization
 
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
-            return res.status(401).json({ error: 'No token provided' })
+            throw new AppError('UNAUTHORIZED', 'No token provided');
         }
 
         const token = authHeader.replace('Bearer ', '')
@@ -29,7 +31,11 @@ export function verifyToken(req, res, next) {
         req.user = decoded
         next()
     } catch (error) {
-        return res.status(401).json({ error: 'Invalid or expired token' })
+        if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') {
+            next(new AppError('INVALID_TOKEN'));
+        } else {
+            next(error);
+        }
     }
 }
 
@@ -40,15 +46,14 @@ export function verifyToken(req, res, next) {
 export function requireRole(allowedRoles) {
     return (req, res, next) => {
         if (!req.user) {
-            return res.status(401).json({ error: 'Authentication required' })
+            return next(new AppError('UNAUTHORIZED'));
         }
 
         if (!allowedRoles.includes(req.user.role)) {
-            return res.status(403).json({
-                error: 'Insufficient permissions',
+            return next(new AppError('FORBIDDEN', `Requires one of: ${allowedRoles.join(', ')}`, {
                 required: allowedRoles,
                 current: req.user.role
-            })
+            }));
         }
 
         next()

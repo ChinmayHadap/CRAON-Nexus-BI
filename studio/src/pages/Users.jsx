@@ -26,7 +26,7 @@ export default function Users() {
 
             if (response.ok) {
                 const data = await response.json()
-                setUsers(data)
+                setUsers(data.data || data)
             }
         } catch (error) {
             console.error('Failed to fetch users:', error)

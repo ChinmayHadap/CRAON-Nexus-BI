@@ -1,14 +1,19 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
+import { useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { ChartCustomizer } from '../components/ChartCustomizer'
+import { useAuth } from '../context/AuthContext'
 import './ReportBuilderWizard.css'
 
 const ReportBuilderWizard = () => {
+    const [searchParams] = useSearchParams()
+    const navigate = useNavigate()
+    const preSelectedDatasetId = searchParams.get('datasetId')
+
+    const { token } = useAuth()
     const [step, setStep] = useState(1)
     const [selectedDataset, setSelectedDataset] = useState(null)
     const [parameters, setParameters] = useState({})
     const [visualConfig, setVisualConfig] = useState({
-        type: 'table',
-        xAxis: '',
         type: 'table',
         xAxis: '',
         yAxis: '',
@@ -36,18 +41,19 @@ const ReportBuilderWizard = () => {
         }
 
         try {
+            // F-011: Use Authorization header from stored token instead of hardcoded roles
+            const headers = { 'Content-Type': 'application/json' }
+            if (token) headers['Authorization'] = `Bearer ${token}`
+
             const response = await fetch('http://localhost:4000/api/reports/saved', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-user-roles': 'Admin'
-                },
+                headers,
                 body: JSON.stringify(reportData)
             })
 
             if (response.ok) {
                 alert('Report saved successfully!')
-                window.location.href = '/reports'
+                navigate('/reports')
             } else {
                 const error = await response.json()
                 alert('Failed to save report: ' + (error.error || 'Unknown error'))
@@ -60,20 +66,14 @@ const ReportBuilderWizard = () => {
 
     return (
         <div className="wizard-container">
-            <div className="wizard-header">
-                <h1>Create New Report</h1>
-                <div className="wizard-progress">
-                    <div className={`step ${step >= 1 ? 'active' : ''}`}>1. Select Data</div>
-                    <div className={`step ${step >= 2 ? 'active' : ''}`}>2. Configure</div>
-                    <div className={`step ${step >= 3 ? 'active' : ''}`}>3. Visualize & Save</div>
-                </div>
-            </div>
+            {/* Header ... */}
 
             <div className="wizard-body">
                 {step === 1 && (
                     <Step1DatasetSelection
                         selectedDataset={selectedDataset}
                         setSelectedDataset={setSelectedDataset}
+                        preSelectedDatasetId={preSelectedDatasetId}
                     />
                 )}
 
@@ -128,38 +128,40 @@ const ReportBuilderWizard = () => {
     )
 }
 
-const Step1DatasetSelection = ({ selectedDataset, setSelectedDataset }) => {
+const Step1DatasetSelection = ({ selectedDataset, setSelectedDataset, preSelectedDatasetId }) => {
+    const { token } = useAuth()
     const [datasets, setDatasets] = useState([])
     const [sqlDatasets, setSqlDatasets] = useState([])
     const [filter, setFilter] = useState('')
 
     React.useEffect(() => {
-        // Fetch SP datasets
-        fetch('http://localhost:4000/api/datasets', {
-            headers: { 'x-user-roles': 'Admin' }
-        })
-            .then(r => r.json())
-            .then(data => {
-                if (Array.isArray(data)) {
-                    setDatasets(data.map(d => ({ ...d, type: 'sp' })))
-                }
-            })
-            .catch(err => console.error('Failed to fetch SP datasets:', err))
+        // F-011: Use Authorization header from stored token
+        const headers = {}
+        if (token) headers['Authorization'] = `Bearer ${token}`
 
-        // Fetch SQL datasets
-        fetch('http://localhost:4000/api/datasets/sql', {
-            headers: { 'x-user-roles': 'Admin' }
-        })
-            .then(r => r.json())
-            .then(data => {
-                if (Array.isArray(data)) {
-                    setSqlDatasets(data.map(d => ({ ...d, type: 'sql' })))
-                }
-            })
-            .catch(err => console.error('Failed to fetch SQL datasets:', err))
-    }, [])
+        Promise.all([
+            fetch('http://localhost:4000/api/datasets', { headers }).then(r => r.json())
+        ]).then(([data]) => {
+            const payload = data.data || data
+            const list = Array.isArray(payload) ? payload : []
+            setDatasets(list)
 
-    const allDatasets = [...datasets, ...sqlDatasets]
+            // Auto-select if requested
+            if (preSelectedDatasetId) {
+                // Note: spList and sqlList were referenced in original code but not defined in this scope. 
+                // Assuming "list" contains all.
+                const found = list.find(d =>
+                    String(d.id) === String(preSelectedDatasetId) ||
+                    d.name === preSelectedDatasetId
+                )
+                if (found) {
+                    setSelectedDataset(found)
+                }
+            }
+        }).catch(err => console.error('Failed to fetch datasets:', err))
+    }, [token, preSelectedDatasetId, setSelectedDataset]) // Added dependencies
+
+    const allDatasets = datasets
     const filtered = allDatasets.filter(d =>
         d.name?.toLowerCase().includes(filter.toLowerCase()) ||
         d.title?.toLowerCase().includes(filter.toLowerCase())
@@ -167,7 +169,13 @@ const Step1DatasetSelection = ({ selectedDataset, setSelectedDataset }) => {
 
     return (
         <div className="step-content">
-            <h2>Select a Dataset</h2>
+            <div className="flex justify-between items-center mb-4">
+                <h2>Select a Dataset</h2>
+                <Link to="/datasets/sql/create" className="btn-secondary text-sm">
+                    + Create New SQL Dataset
+                </Link>
+            </div>
+
             <input
                 type="text"
                 placeholder="🔍 Search datasets..."
@@ -246,14 +254,21 @@ const Step3Visualization = ({
     folderId,
     setFolderId
 }) => {
+    const { token } = useAuth()
     const [folders, setFolders] = useState([])
 
     React.useEffect(() => {
-        fetch('http://localhost:4000/api/folders')
+        const headers = {}
+        if (token) headers['Authorization'] = `Bearer ${token}`
+
+        fetch('http://localhost:4000/api/folders', { headers })
             .then(r => r.json())
-            .then(data => setFolders(data.folders || []))
+            .then(data => {
+                const payload = data.data || data
+                setFolders(payload.folders || [])
+            })
             .catch(err => console.error('Failed to fetch folders:', err))
-    }, [])
+    }, [token])
 
     /* Flatten folder tree for dropdown */
     const flattenFolders = (nodes, depth = 0) => {

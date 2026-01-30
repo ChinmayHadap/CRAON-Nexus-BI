@@ -23,35 +23,16 @@ function ProtectedRoute({ children }) {
   return isAuthenticated ? children : <Navigate to="/login" replace />;
 }
 
-function Nav() {
-  const { isAuthenticated, user, logout } = useAuth();
-
-  if (!isAuthenticated) return null;
-
-  return (
-    <nav className="topnav">
-      <NavLink to="/reports">Reports</NavLink>
-      <NavLink to="/dashboards">Dashboards</NavLink>
-      <NavLink to="/reports/create">✨ New Report</NavLink>
-      <NavLink to="/datasets/sql/create">📝 New SQL Dataset</NavLink>
-      {user?.role === 'Admin' && (
-        <NavLink to="/users">👥 Users</NavLink>
-      )}
-      <div style={{ marginLeft: 'auto', display: 'flex', gap: '1rem', alignItems: 'center' }}>
-        <span>👤 {user?.username} ({user?.role})</span>
-        <button onClick={logout} style={{ padding: '0.5rem 1rem', cursor: 'pointer' }}>
-          Logout
-        </button>
-      </div>
-    </nav>
-  );
-}
+// Header is now imported
+import Header from "./components/Header.jsx";
+const NotificationPreferences = React.lazy(() => import("./components/NotificationPreferences.jsx"));
+const FavoritesPage = React.lazy(() => import("./pages/FavoritesPage.jsx"));
 
 function App() {
   return (
     <AuthProvider>
-      <BrowserRouter>
-        <Nav />
+      <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <Header />
         <Suspense fallback={<div className="p-8 text-center text-gray-500">Loading component...</div>}>
           <Routes>
             <Route path="/login" element={<Login />} />
@@ -62,6 +43,8 @@ function App() {
             <Route path="/datasets/sql/create" element={<ProtectedRoute><CreateDatasetSQL /></ProtectedRoute>} />
             <Route path="/users" element={<ProtectedRoute><Users /></ProtectedRoute>} />
             <Route path="/scheduled-reports" element={<ProtectedRoute><ScheduledReports /></ProtectedRoute>} />
+            <Route path="/notifications" element={<ProtectedRoute><NotificationPreferences /></ProtectedRoute>} />
+            <Route path="/favorites" element={<ProtectedRoute><FavoritesPage /></ProtectedRoute>} />
           </Routes>
         </Suspense>
       </BrowserRouter>

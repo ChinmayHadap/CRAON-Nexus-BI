@@ -1,20 +1,32 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { Plus, Search } from 'lucide-react'
 import { FolderTree } from '../components/FolderTree'
 import { FolderCreateModal } from '../components/FolderCreateModal'
+import { ParameterForm } from '../components/ParameterForm'
+import { useAuth } from '../context/AuthContext'
 import { Line, Bar } from 'react-chartjs-2'
 import { Chart as ChartJS, CategoryScale, LinearScale, PointElement, LineElement, BarElement, Tooltip, Legend } from 'chart.js'
 import { ChartCustomizer } from '../components/ChartCustomizer'
 import ChartView from '../components/ChartView'
+import ReportCard from '../components/ReportCard'
+import { getSelectedSourceId } from '../lib/source'
+import FavoriteButton from '../components/FavoriteButton'
+import { favoritesApi } from '../api/favorites'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, BarElement, Tooltip, Legend)
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:4000'
 
-const safeJsonParse = (val, fallback = {}) => {
+const safeJsonParseDeep = (val, fallback = {}) => {
   if (!val) return fallback
   if (typeof val === 'object') return val
   if (typeof val === 'string') {
-    try { return JSON.parse(val) } catch { return fallback }
+    try {
+      const parsed = JSON.parse(val)
+      if (typeof parsed === 'string') return safeJsonParseDeep(parsed, fallback)
+      return parsed
+    } catch { return fallback }
   }
   return fallback
 }
@@ -25,39 +37,52 @@ const defaultFrom = todayISO(addDays(new Date(), -30))
 const defaultTo = todayISO(new Date())
 
 export default function Reports() {
+  const navigate = useNavigate()
+
   // Folder state
   const [folders, setFolders] = useState([])
   const [selectedFolderId, setSelectedFolderId] = useState(null)
   const [createModalOpen, setCreateModalOpen] = useState(false)
   const [parentFolderIdForCreate, setParentFolderIdForCreate] = useState(null)
 
-  // Report generation state
+  const { token } = useAuth()
+
+  // Search state
+  const [searchQuery, setSearchQuery] = useState('')
+
+  // Execution state (for running saved reports)
   const [datasets, setDatasets] = useState([])
-  const [proc, setProc] = useState('')  // Start with no dataset selected
-  const [fromDate, setFrom] = useState(defaultFrom)
-  const [toDate, setTo] = useState(defaultTo)
-  const [gstin, setGSTIN] = useState('')
-  const [branch, setBranch] = useState('PUNE')
   const [rows, setRows] = useState([])
   const [chart, setChart] = useState('table')
-  const [name, setName] = useState('My Report')
+  const [name, setName] = useState('')
   const [loading, setLoading] = useState(false)
   const [visualConfig, setVisualConfig] = useState({})
+  const [error, setError] = useState(null)
+  const [dynamicParams, setDynamicParams] = useState({})
 
-  // Saved reports
   const [savedReports, setSavedReports] = useState([])
-
-  // Pin to Dashboard
   const [dashboards, setDashboards] = useState([])
   const [pinModalOpen, setPinModalOpen] = useState(false)
   const [reportToPin, setReportToPin] = useState(null)
 
+  // Parameter Modal State
+  const [showParamsModal, setShowParamsModal] = useState(false);
+  const [currentReport, setCurrentReport] = useState(null);
+  const [parameterValues, setParameterValues] = useState({});
+
+  // Results Display State
+  const [reportResults, setReportResults] = useState(null)
+  const [showResultsModal, setShowResultsModal] = useState(false)
+  const [runningReportId, setRunningReportId] = useState(null)
+
   useEffect(() => {
-    fetchFolders()
-    fetchDatasets()
-    fetchSavedReports()
-    fetchDashboards()
-  }, [])
+    if (token) {
+      fetchFolders()
+      fetchDatasets() // Still needed for running saved reports
+      fetchSavedReports()
+      fetchDashboards()
+    }
+  }, [token])
 
   useEffect(() => {
     fetchSavedReports()
@@ -65,9 +90,13 @@ export default function Reports() {
 
   const fetchFolders = async () => {
     try {
-      const response = await fetch(`${API_BASE}/api/folders`)
+      const response = await fetch(`${API_BASE}/api/folders`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      })
       const data = await response.json()
-      setFolders(data.folders || [])
+      // Backend uses sendSuccess which wraps response in { success: true, data: {...} }
+      const folders = data.data?.folders || data.folders || []
+      setFolders(folders)
     } catch (error) {
       console.error('Error fetching folders:', error)
     }
@@ -75,35 +104,60 @@ export default function Reports() {
 
   const fetchDatasets = async () => {
     try {
-      const response = await fetch(`${API_BASE}/api/datasets`)
+      const response = await fetch(`${API_BASE}/api/datasets`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      })
       const data = await response.json()
-      setDatasets(data)
-      // Auto-select first dataset if none selected
-      if (data.length > 0 && !proc) {
-        setProc(data[0].name)
-      }
+      const datasetList = data.data || data || []
+      const datasetsArray = Array.isArray(datasetList) ? datasetList : []
+      setDatasets(datasetsArray)
     } catch (error) {
       console.error('Error fetching datasets:', error)
+      setDatasets([])
     }
   }
 
   const fetchSavedReports = async () => {
+    console.log('🔍 Fetching saved reports...');
+    setLoading(true);
+
     try {
       const url = selectedFolderId
         ? `${API_BASE}/api/folders/${selectedFolderId}/reports`
         : `${API_BASE}/api/reports/saved`
-      const response = await fetch(url)
+
+      const response = await fetch(url, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+
+      console.log('🔍 Response status:', response.status);
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
       const data = await response.json()
-      setSavedReports(Array.isArray(data) ? data : [])
+      // Backend uses sendSuccess which wraps response
+      const reports = data.data || data || []
+      console.log('🔍 Reports loaded:', reports.length, 'reports');
+      setSavedReports(Array.isArray(reports) ? reports : [])
+      setError(null);
     } catch (error) {
-      console.error('Error fetching saved reports:', error)
+      console.error('❌ Failed to load reports:', error)
+      setError(error.message)
       setSavedReports([])
+    } finally {
+      // CRITICAL: Always clear loading, even on error
+      console.log('🔍 Setting loading to FALSE');
+      setLoading(false);
     }
   }
 
   const fetchDashboards = async () => {
     try {
-      const response = await fetch(`${API_BASE}/api/dashboards`)
+      const response = await fetch(`${API_BASE}/api/dashboards`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      })
       const data = await response.json()
       setDashboards(Array.isArray(data) ? data : [])
     } catch (error) {
@@ -117,7 +171,10 @@ export default function Reports() {
     try {
       await fetch(`${API_BASE}/api/dashboards/${dashboardId}/widgets`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify({
           report_id: reportToPin.id,
           layout: {
@@ -126,7 +183,7 @@ export default function Reports() {
             w: 6,
             h: 4,
             title: reportToPin.name,
-            chart_type: safeJsonParse(reportToPin.visualization_config, {}).type || 'table'
+            chart_type: safeJsonParseDeep(reportToPin.visualization_config, {}).type || 'table'
           }
         })
       })
@@ -139,102 +196,145 @@ export default function Reports() {
     }
   }
 
-  const payload = useMemo(() => {
-    const p = { FromDate: fromDate, ToDate: toDate }
-    if (gstin) p.GSTIN = gstin
-    if (branch) p.BranchCode = branch
-    return p
-  }, [fromDate, toDate, gstin, branch])
-
-  const run = async () => {
-    if (!proc) {
-      alert('Please select a dataset first')
-      return
-    }
-    setLoading(true)
-    try {
-      const resp = await fetch(`${API_BASE}/api/reports/${proc}/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-roles': 'Finance,Branch:PUNE' },
-        body: JSON.stringify(payload)
-      })
-      const data = await resp.json()
-      setRows(data.rows || [])
-    } catch (error) {
-      console.error('Error running report:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const doSave = async () => {
-    try {
-      const response = await fetch(`${API_BASE}/api/reports/saved`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name,
-          proc,
-          params: payload,
-          chart,
-          visualization_config: JSON.stringify({ ...(visualConfig || {}), type: chart }),
-          folder_id: selectedFolderId
-        })
-      })
-      const newReport = await response.json()
-      alert('Report saved!')
-      fetchSavedReports()
-    } catch (error) {
-      console.error('Error saving report:', error)
-      alert('Failed to save report')
-    }
-  }
-
-  const doExport = async (fmt) => {
-    const resp = await fetch(`${API_BASE}/api/reports/${proc}/export?fmt=${fmt}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-roles': 'Finance,Branch:PUNE' },
-      body: JSON.stringify(payload)
-    })
-    const blob = await resp.blob()
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = `${proc}.${fmt}`
-    a.click()
-  }
+  // Filter reports based on search query
+  const filteredReports = savedReports.filter(report =>
+    report.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    report.description?.toLowerCase().includes(searchQuery.toLowerCase())
+  )
 
   const runSavedReport = async (report) => {
-    setLoading(true)
-    try {
-      // Parse params if it's a JSON string
-      let params = report.params
-      if (typeof params === 'string') {
-        try {
-          params = JSON.parse(params)
-        } catch (e) {
-          params = {}
+    console.log('🔍 Checking report for parameters:', report);
+
+    const foundId = report?.id || report?.report_id || report?.reportId;
+    const reportObject = report?.report || report;
+
+    if (!foundId) {
+      console.error('❌ No report ID found!', report);
+      alert('Error: Cannot run report - no ID found');
+      return;
+    }
+
+    // Check if report has parameters
+    let params = reportObject.params;
+
+    // Parse params if it's a JSON string
+    if (typeof params === 'string') {
+      try {
+        params = JSON.parse(params);
+      } catch (e) {
+        console.warn('Could not parse params:', e);
+        params = null;
+      }
+    }
+
+    console.log('🔍 Report params:', params);
+
+    // If report has parameters, show parameter modal first
+    if (params && Array.isArray(params) && params.length > 0) {
+      console.log('📋 Report requires parameters, showing modal...');
+      setCurrentReport({ ...reportObject, id: foundId });
+      setShowParamsModal(true);
+
+      // Initialize parameter values with defaults
+      const initialValues = {};
+      params.forEach(param => {
+        if (param.default) {
+          initialValues[param.name] = param.default;
+        } else if (param.type === 'date') {
+          initialValues[param.name] = new Date().toISOString().split('T')[0];
+        } else {
+          initialValues[param.name] = '';
         }
+      });
+      setParameterValues(initialValues);
+      return;
+    }
+
+    // If no parameters, run directly
+    console.log('▶️ No parameters required, running directly...');
+    await executeReport(foundId, reportObject, {});
+  }
+
+  const executeReport = async (reportId, reportObject, params) => {
+    const url = `${API_BASE}/api/reports/${reportId}/run`; // Use API_BASE constant
+    console.log('🚀 Executing report:', reportId, 'with params:', params);
+
+    try {
+      setRunningReportId(reportId);
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => {
+        console.log('⏱️ Request timeout after 30 seconds');
+        controller.abort();
+      }, 30000);
+
+      // Include source header
+      const sourceId = getSelectedSourceId();
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'x-source-id': sourceId
+        },
+        body: JSON.stringify({ parameters: params }),
+        signal: controller.signal
+      });
+
+      clearTimeout(timeoutId);
+
+      console.log('✅ Response status:', response.status, response.statusText);
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.error('❌ Response error:', errorText);
+        throw new Error(`HTTP error! status: ${response.status}`);
       }
 
-      const resp = await fetch(`${API_BASE}/api/reports/${report.proc}/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-roles': 'Finance,Branch:PUNE' },
-        body: JSON.stringify(params || {})
-      })
-      const data = await resp.json()
-      setRows(data.rows || [])
+      const data = await response.json();
+      console.log('✅ Report response:', data);
 
-      const vc = safeJsonParse(report.visualization_config, {})
-      const chartType = vc.type || report.chart || 'table'
+      // Handle wrapped response (standard Craon format)
+      const responseData = data.data || data;
+      const rows = responseData.rows || responseData;
 
-      setChart(chartType)
-      setVisualConfig(vc)
-      setName(report.name)
+      console.log('✅ Setting rows:', rows?.length || 0, 'rows');
+
+      setRows(rows || []);
+
+      // Show results in modal
+      setReportResults({
+        reportName: reportObject.name || 'Report',
+        reportId: reportId,
+        data: responseData,
+        parameters: params
+      });
+      setShowResultsModal(true);
+
+      // Configure chart if present
+      const vc = safeJsonParseDeep(reportObject.visualization_config, {});
+      setChart(vc.type || reportObject.chart || 'table');
+      setVisualConfig(vc);
+      setName(reportObject.name);
+
+      // Close parameter modal if open
+      setShowParamsModal(false);
+
+      // Track view
+      try { favoritesApi.recordView(reportId); } catch (e) { }
+
     } catch (error) {
-      console.error('Error running saved report:', error)
-      alert('Failed to run report')
+      console.error('❌ Error executing report:', error);
+
+      if (error.name === 'AbortError') {
+        alert('Report took too long (timeout after 30s)');
+      } else {
+        alert(`Failed to run report: ${error.message}`);
+      }
+      setRows([]); // Clear rows on error
     } finally {
-      setLoading(false)
+      setRunningReportId(null);
     }
   }
 
@@ -242,7 +342,8 @@ export default function Reports() {
     if (!confirm('Delete this report?')) return
     try {
       await fetch(`${API_BASE}/api/reports/saved/${reportId}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
       })
       fetchSavedReports()
     } catch (error) {
@@ -251,7 +352,6 @@ export default function Reports() {
     }
   }
 
-  // Folder actions
   const handleCreateFolder = (parentId) => {
     setParentFolderIdForCreate(parentId)
     setCreateModalOpen(true)
@@ -261,46 +361,45 @@ export default function Reports() {
     try {
       await fetch(`${API_BASE}/api/folders`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify(folderData)
       })
       fetchFolders()
-    } catch (error) {
-      console.error('Error creating folder:', error)
-    }
+    } catch (error) { console.error('Error creating folder:', error) }
   }
 
   const handleRenameFolder = async (folderId) => {
     const newName = prompt('Enter new folder name:')
     if (!newName) return
-
     try {
       await fetch(`${API_BASE}/api/folders/${folderId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify({ name: newName })
       })
       fetchFolders()
-    } catch (error) {
-      console.error('Error renaming folder:', error)
-    }
+    } catch (error) { console.error('Error renaming folder:', error) }
   }
 
   const handleDeleteFolder = async (folderId) => {
     if (!confirm('Delete this folder? Reports will be moved to parent folder.')) return
-
     try {
       await fetch(`${API_BASE}/api/folders/${folderId}?action=move_to_parent`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
       })
       fetchFolders()
-      if (selectedFolderId === folderId) {
-        setSelectedFolderId(null)
-      }
-    } catch (error) {
-      console.error('Error deleting folder:', error)
-    }
+      if (selectedFolderId === folderId) setSelectedFolderId(null)
+    } catch (error) { console.error('Error deleting folder:', error) }
   }
+
+  console.log('🔍 RENDER STATE:', { loading, error, reportsCount: savedReports.length, showResultsModal, hasResults: !!reportResults });
 
   return (
     <section className="flex h-screen overflow-hidden">
@@ -318,227 +417,238 @@ export default function Reports() {
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto">
-        <div className="container mx-auto p-6">
-          <h1 className="text-2xl font-bold mb-4">📊 Reports</h1>
-
-          {/* Breadcrumb */}
-          {selectedFolderId && (
-            <nav className="text-sm text-gray-600 mb-4">
-              <a onClick={() => setSelectedFolderId(null)} className="hover:underline cursor-pointer">🏠 All Reports</a>
-              <span className="mx-2">›</span>
-              <span>Current Folder</span>
-            </nav>
-          )}
-
-          {/* Report Generator */}
-          <div className="bg-white rounded-lg shadow-md p-6 mb-6">
-            <h2 className="text-lg font-semibold mb-4">Generate New Report</h2>
-
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Dataset</label>
-                <select
-                  value={proc}
-                  onChange={e => setProc(e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                >
-                  <option value="">-- Select Dataset --</option>
-                  {datasets.map(d => <option key={d.name} value={d.name}>{d.title}</option>)}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">From Date</label>
-                <input
-                  type="date"
-                  value={fromDate}
-                  onChange={e => setFrom(e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">To Date</label>
-                <input
-                  type="date"
-                  value={toDate}
-                  onChange={e => setTo(e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Branch</label>
-                <input
-                  value={branch}
-                  onChange={e => setBranch(e.target.value)}
-                  placeholder="PUNE"
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                />
-              </div>
-            </div>
-
-            <div className="flex gap-3 items-center flex-wrap">
-              <button
-                onClick={run}
-                disabled={loading}
-                className="bg-purple-600 text-white px-6 py-2 rounded-md hover:bg-purple-700 disabled:bg-gray-300"
-              >
-                {loading ? 'Running...' : '▶ Generate'}
-              </button>
-
-              <button
-                onClick={() => doExport('csv')}
-                className="bg-gray-600 text-white px-4 py-2 rounded-md hover:bg-gray-700"
-              >
-                📄 Export CSV
-              </button>
-
-              <button
-                onClick={() => doExport('xlsx')}
-                className="bg-gray-600 text-white px-4 py-2 rounded-md hover:bg-gray-700"
-              >
-                📊 Export XLSX
-              </button>
-
-              <select
-                value={chart}
-                onChange={e => {
-                  const next = e.target.value
-                  setChart(next)
-                  setVisualConfig(prev => ({ ...(prev || {}), type: next }))
-                }}
-                className="px-3 py-2 border border-gray-300 rounded-md"
-              >
-                <option value="table">Table</option>
-                <option value="bar">Bar Chart</option>
-                <option value="horizontal-bar">Horizontal Bar</option>
-                <option value="stacked-bar">Stacked Bar</option>
-                <option value="line">Line Chart</option>
-                <option value="area">Area Chart</option>
-                <option value="pie">Pie Chart</option>
-                <option value="donut">Donut Chart</option>
-                <option value="radar">Radar Chart</option>
-                <option value="scatter">Scatter Plot</option>
-                <option value="funnel">Funnel Chart</option>
-                <option value="gauge">Gauge Chart</option>
-                <option value="kpi">KPI Card</option>
-                <option value="pivot">Pivot Table</option>
-              </select>
-
-              <input
-                value={name}
-                onChange={e => setName(e.target.value)}
-                placeholder="Report name"
-                className="px-3 py-2 border border-gray-300 rounded-md min-w-[150px]"
-              />
-
-              <button
-                onClick={doSave}
-                className="bg-green-600 text-white px-4 py-2 rounded-md hover:bg-green-700"
-              >
-                💾 Save
-              </button>
+        {loading ? (
+          <div className="flex items-center justify-center h-64">
+            <div className="text-center">
+              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-purple-600 mx-auto"></div>
+              <p className="mt-4 text-gray-600">Loading reports...</p>
             </div>
           </div>
-
-          {/* Chart Customization Panel - Only show for charts that need X/Y axis */}
-          {rows.length > 0 && ['bar', 'horizontal-bar', 'stacked-bar', 'line', 'area', 'pie', 'donut', 'radar', 'scatter'].includes(chart) && (
-            <div className="bg-white rounded-lg shadow-md p-6 mb-6">
-              <ChartCustomizer
-                config={visualConfig}
-                onChange={setVisualConfig}
-                availableColumns={rows[0] ? Object.keys(rows[0]) : []}
-              />
-            </div>
-          )}
-
-          {/* Results */}
-          {rows.length > 0 && (
-            <div className="bg-white rounded-lg shadow-md p-6 mb-6">
-              <h3 className="text-lg font-semibold mb-4">Results ({rows.length} rows)</h3>
-
-              {chart === 'table' ? (
-                <div className="overflow-auto max-h-96">
-                  <table className="min-w-full text-sm">
-                    <thead className="bg-gray-50 sticky top-0">
-                      <tr>
-                        {rows[0] && Object.keys(rows[0]).map(c => (
-                          <th key={c} className="px-4 py-2 text-left font-semibold">{c}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {rows.map((r, i) => (
-                        <tr key={i} className="border-t hover:bg-gray-50">
-                          {Object.keys(rows[0] || {}).map(c => (
-                            <td key={c} className="px-4 py-2">{String(r[c])}</td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <>
-                  {/* Show which columns are being used */}
-                  <div className="text-xs text-gray-500 mb-2">
-                    <span className="mr-4">📊 X-Axis: <strong>{visualConfig?.xAxis || 'Auto-detect'}</strong></span>
-                    <span>📈 Y-Axis: <strong>{visualConfig?.yAxis || 'Auto-detect'}</strong></span>
-                  </div>
-                  <ChartView chart={chart} rows={rows} visualConfig={visualConfig} />
-                </>
-              )}
-            </div>
-          )}
-
-          {/* Saved Reports */}
-          <div className="bg-white rounded-lg shadow-md p-6">
-            <h3 className="text-lg font-semibold mb-4">
-              Saved Reports {selectedFolderId ? 'in this folder' : ''}
-            </h3>
+        ) : error ? (
+          <div className="p-4 bg-red-50 border border-red-200 rounded m-6">
+            <h3 className="font-bold text-red-900">Error Loading Reports</h3>
+            <p className="text-red-700">{error}</p>
+            <button
+              onClick={() => window.location.reload()}
+              className="mt-2 px-4 py-2 bg-red-600 text-white rounded"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <div className="p-6">
+            <h1 className="text-2xl font-bold mb-6">Reports</h1>
 
             {savedReports.length === 0 ? (
-              <p className="text-gray-500 text-center py-8">No saved reports yet</p>
+              <p className="text-gray-500">No reports found</p>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {savedReports.map(report => (
-                  <div
-                    key={report.id}
-                    className="border border-gray-200 rounded-lg p-4 hover:shadow-md transition"
-                  >
-                    <h4 className="font-semibold text-sm mb-2">{report.name}</h4>
-                    <p className="text-xs text-gray-600 mb-2">{report.proc}</p>
-                    <div className="flex gap-2">
-                      <button
-                        onClick={() => runSavedReport(report)}
-                        className="text-xs text-purple-600 hover:text-purple-800"
-                      >
-                        ▶️ Run
-                      </button>
-                      <button
-                        onClick={() => {
-                          setReportToPin(report)
-                          setPinModalOpen(true)
-                        }}
-                        className="text-xs text-blue-600 hover:text-blue-800"
-                      >
-                        📌 Pin
-                      </button>
-                      <button
-                        onClick={() => handleDeleteReport(report.id)}
-                        className="text-xs text-red-600 hover:text-red-800"
-                      >
-                        🗑️ Delete
-                      </button>
-                    </div>
+                  <div key={report.id} className="border rounded-lg p-4 shadow-sm">
+                    <h3 className="font-semibold text-lg">{report.name}</h3>
+                    {report.description && (
+                      <p className="text-sm text-gray-600 mt-2">{report.description}</p>
+                    )}
+                    <button
+                      onClick={() => runSavedReport(report)}
+                      disabled={runningReportId === report.id}
+                      className={`mt-4 px-4 py-2 rounded transition-colors ${runningReportId === report.id
+                        ? 'bg-gray-400 cursor-not-allowed text-white'
+                        : 'bg-purple-600 hover:bg-purple-700 text-white'
+                        }`}
+                    >
+                      {runningReportId === report.id ? 'Running...' : 'Run'}
+                    </button>
                   </div>
                 ))}
               </div>
             )}
+
+            {/* Results Modal - AFTER reports list */}
+            {showResultsModal && reportResults && (
+              <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                <div className="bg-white rounded-lg shadow-xl max-w-4xl w-full max-h-[80vh] flex flex-col m-4">
+                  <div className="flex justify-between items-center px-6 py-4 border-b">
+                    <h2 className="text-xl font-bold">
+                      ✅ {reportResults.reportName} - Results
+                    </h2>
+                    <button
+                      onClick={() => {
+                        setShowResultsModal(false);
+                        setReportResults(null);
+                      }}
+                      className="text-gray-500 hover:text-gray-700 text-2xl"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <div className="flex-1 overflow-auto p-6">
+                    <div className="mb-4 p-3 bg-green-50 border border-green-200 rounded">
+                      <p className="text-green-800">Report executed successfully!</p>
+                      {reportResults.parameters && Object.keys(reportResults.parameters).length > 0 && (
+                        <div className="mt-2 text-sm text-green-700">
+                          <strong>Parameters:</strong>
+                          <ul className="list-disc pl-5 mt-1">
+                            {Object.entries(reportResults.parameters).map(([k, v]) => (
+                              <li key={k}>{k}: {v}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                    <pre className="bg-gray-50 p-4 rounded border overflow-auto text-sm">
+                      {JSON.stringify(reportResults.data, null, 2)}
+                    </pre>
+                  </div>
+                  <div className="px-6 py-4 border-t flex justify-end">
+                    <button
+                      onClick={() => {
+                        setShowResultsModal(false);
+                        setReportResults(null);
+                      }}
+                      className="px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Parameter Input Modal */}
+            {showParamsModal && currentReport && (
+              <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+                <div className="bg-white rounded-lg shadow-xl max-w-2xl w-full max-h-[80vh] flex flex-col">
+                  <div className="flex justify-between items-center px-6 py-4 border-b">
+                    <div>
+                      <h2 className="text-xl font-bold">{currentReport.name}</h2>
+                      <p className="text-sm text-gray-600 mt-1">Enter report parameters</p>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setShowParamsModal(false);
+                        setCurrentReport(null);
+                        setParameterValues({});
+                      }}
+                      className="text-gray-400 hover:text-gray-600 text-2xl"
+                    >
+                      ×
+                    </button>
+                  </div>
+
+                  <div className="flex-1 overflow-auto px-6 py-4">
+                    {(() => {
+                      let params = currentReport.params;
+                      if (typeof params === 'string') {
+                        try {
+                          params = JSON.parse(params);
+                        } catch (e) {
+                          params = [];
+                        }
+                      }
+
+                      if (!Array.isArray(params)) params = [];
+
+                      return (
+                        <div className="space-y-4">
+                          {params.map((param, index) => (
+                            <div key={index} className="flex flex-col">
+                              <label className="font-semibold mb-2">
+                                {param.label || param.name}
+                                {param.required && <span className="text-red-500 ml-1">*</span>}
+                              </label>
+
+                              {param.type === 'date' ? (
+                                <input
+                                  type="date"
+                                  value={parameterValues[param.name] || ''}
+                                  onChange={(e) => setParameterValues({
+                                    ...parameterValues,
+                                    [param.name]: e.target.value
+                                  })}
+                                  className="border border-gray-300 rounded px-3 py-2"
+                                  required={param.required}
+                                />
+                              ) : param.type === 'number' ? (
+                                <input
+                                  type="number"
+                                  value={parameterValues[param.name] || ''}
+                                  onChange={(e) => setParameterValues({
+                                    ...parameterValues,
+                                    [param.name]: e.target.value
+                                  })}
+                                  className="border border-gray-300 rounded px-3 py-2"
+                                  placeholder={param.placeholder}
+                                  required={param.required}
+                                />
+                              ) : param.type === 'select' && param.options ? (
+                                <select
+                                  value={parameterValues[param.name] || ''}
+                                  onChange={(e) => setParameterValues({
+                                    ...parameterValues,
+                                    [param.name]: e.target.value
+                                  })}
+                                  className="border border-gray-300 rounded px-3 py-2"
+                                  required={param.required}
+                                >
+                                  <option value="">Select...</option>
+                                  {param.options.map((opt, i) => (
+                                    <option key={i} value={opt.value || opt}>
+                                      {opt.label || opt}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  type="text"
+                                  value={parameterValues[param.name] || ''}
+                                  onChange={(e) => setParameterValues({
+                                    ...parameterValues,
+                                    [param.name]: e.target.value
+                                  })}
+                                  className="border border-gray-300 rounded px-3 py-2"
+                                  placeholder={param.placeholder}
+                                  required={param.required}
+                                />
+                              )}
+
+                              {param.description && (
+                                <p className="text-sm text-gray-500 mt-1">{param.description}</p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  <div className="px-6 py-4 border-t flex justify-end gap-3">
+                    <button
+                      onClick={() => {
+                        setShowParamsModal(false);
+                        setCurrentReport(null);
+                        setParameterValues({});
+                      }}
+                      className="px-4 py-2 border border-gray-300 rounded hover:bg-gray-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      onClick={() => executeReport(currentReport.id, currentReport, parameterValues)}
+                      disabled={runningReportId === currentReport.id}
+                      className="px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700 disabled:bg-gray-400"
+                    >
+                      {runningReportId === currentReport.id ? 'Running...' : 'Run Report'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-        </div>
+        )}
       </main>
+
+
 
       {/* Folder Create Modal */}
       <FolderCreateModal
@@ -548,45 +658,30 @@ export default function Reports() {
         onSubmit={handleSubmitFolder}
       />
 
+
+
       {/* Pin to Dashboard Modal */}
       {pinModalOpen && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
           <div className="bg-white rounded-lg shadow-xl p-6 w-96 max-w-full">
             <h3 className="text-lg font-semibold mb-4">📌 Pin to Dashboard</h3>
-            <p className="text-sm text-gray-600 mb-4">
-              Select a dashboard to pin "{reportToPin?.name}"
-            </p>
-
-            {dashboards.length === 0 ? (
-              <p className="text-gray-500 text-center py-4">No dashboards available. Create one first.</p>
-            ) : (
-              <div className="space-y-2 max-h-60 overflow-y-auto">
-                {dashboards.map(dash => (
-                  <button
-                    key={dash.id}
-                    onClick={() => handlePinToDashboard(dash.id)}
-                    className="w-full text-left px-4 py-2 border border-gray-200 rounded-md hover:bg-purple-50 hover:border-purple-300 transition"
-                  >
-                    📊 {dash.name}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="mt-4 flex justify-end">
-              <button
-                onClick={() => {
-                  setPinModalOpen(false)
-                  setReportToPin(null)
-                }}
-                className="px-4 py-2 text-gray-600 hover:text-gray-800"
-              >
-                Cancel
-              </button>
+            {/* Dashboard List */}
+            <div className="space-y-2 max-h-60 overflow-y-auto">
+              {dashboards.map(dash => (
+                <button
+                  key={dash.id}
+                  onClick={() => handlePinToDashboard(dash.id)}
+                  className="w-full text-left px-4 py-2 border border-gray-200 rounded-md hover:bg-purple-50 hover:border-purple-300 transition"
+                >
+                  📊 {dash.name}
+                </button>
+              ))}
             </div>
+            <button onClick={() => setPinModalOpen(false)} className="mt-4 text-gray-500 w-full text-center">Cancel</button>
           </div>
         </div>
       )}
+
     </section>
   )
 }

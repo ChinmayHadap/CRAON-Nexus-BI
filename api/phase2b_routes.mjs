@@ -1,8 +1,20 @@
 import express from 'express'
 import { query } from './db/mssql_client.mjs'
-import { validateReportParams, validateSavedReport, validateDashboard } from './validation.mjs'
+import { validateReportParams, validateSavedReport, validateDashboard } from './validation_schemas.mjs'
 import { reportLimiter, exportLimiter } from './rate_limiter.mjs'
 import { verifyToken, optionalAuth } from './auth_middleware.mjs'
+import { executeParameterizedQuery, QUERY_CONFIG } from './db/safe_query_executor.mjs'
+import { buildPaginatedQuery, buildCountQuery } from './sql_utils.mjs'
+import {
+  getCache,
+  setCache,
+  generateCacheKey,
+  CACHE_TTL
+} from './cache_service.mjs'
+import { logError } from './logger.mjs'
+import { AppError } from './enhanced_error_handler.mjs'
+import { logAudit, extractAuditContext } from '../../backend/services/audit_service.mjs';
+import { recordView } from '../../backend/services/favorites_service.mjs';
 
 const router = express.Router()
 router.use(express.json())
@@ -15,19 +27,90 @@ const MAX_XLSX_ROWS = 50000
 // function getUserRole(req) { ... } removed - usage replaced by req.user.role
 
 // Meta endpoints (Mock for now, or could come from DB)
-router.get('/api/meta/branches', (_q, r) => r.json([{ code: 'PUNE' }, { code: 'NAGPUR' }, { code: 'MUMBAI' }]))
-router.get('/api/meta/gstins', (_q, r) => r.json([{ gstin: '27ABCDE1234F1Z5' }, { gstin: '27PQRSX9876M1Z2' }]))
+router.get('/api/meta/branches', (_q, r, next) => r.sendSuccess([{ code: 'PUNE' }, { code: 'NAGPUR' }, { code: 'MUMBAI' }]))
+router.get('/api/meta/gstins', (_q, r, next) => r.sendSuccess([{ gstin: '27ABCDE1234F1Z5' }, { gstin: '27PQRSX9876M1Z2' }]))
 
 //====================================================================
 // Saved Reports
 //====================================================================
 
-router.get('/api/reports/saved', verifyToken, async (_q, r) => {
+router.get('/api/reports/saved', verifyToken, async (req, r, next) => {
   try {
-    const res = await query('SELECT id, name, description, folder_id, dataset_id, dataset_slug, dataset_slug as [proc], visualization_config, params, created_by, created_at, updated_at FROM reports ORDER BY created_at DESC')
-    r.json(res.rows)
+    // Check if client requests pagination (backward compatibility)
+    const usePagination = req.query.page !== undefined || req.query.pageSize !== undefined;
+
+    // Parse pagination parameters
+    const page = parseInt(req.query.page) || 0;
+    const pageSize = parseInt(req.query.pageSize) || 100; // default 100 reports per page
+    const sortColumn = req.query.sortColumn || 'created_at';
+    const sortDirection = req.query.sortDirection || 'DESC';
+
+    const cacheKey = generateCacheKey('reports_saved', { page, pageSize, sortColumn, sortDirection });
+
+    // Check cache first
+    const cached = getCache(cacheKey);
+    if (cached) {
+      // Return old format if not using pagination
+      return r.sendBackwardCompatible(usePagination ? cached : cached.data || cached);
+    }
+
+    // Build paginated query
+    const baseQuery = 'SELECT id, name, description, folder_id, dataset_id, dataset_slug, dataset_slug as [proc], visualization_config, params, created_by, created_at, updated_at FROM reports';
+    const paginatedQuery = buildPaginatedQuery(
+      baseQuery,
+      page,
+      pageSize,
+      sortColumn,
+      sortDirection
+    );
+
+    // Execute query with timeout and result limit
+    const res = await executeParameterizedQuery(
+      paginatedQuery.sql,
+      paginatedQuery.params,
+      {
+        timeout: QUERY_CONFIG.SHORT_TIMEOUT, // 10 seconds for lookup
+        maxRows: QUERY_CONFIG.LOOKUP_MAX_ROWS + pageSize, // Allow page + buffer
+        metrics: true
+      }
+    );
+
+    // Get total count for pagination metadata
+    const countQuery = buildCountQuery(baseQuery);
+    const countResult = await executeParameterizedQuery(
+      countQuery.sql,
+      countQuery.params,
+      { timeout: QUERY_CONFIG.SHORT_TIMEOUT, metrics: false }
+    );
+    const totalCount = countResult.rows[0]?.total || 0;
+
+    // Build response with pagination metadata
+    const response = {
+      data: res.rows,
+      pagination: {
+        page,
+        pageSize,
+        totalCount,
+        totalPages: Math.ceil(totalCount / pageSize),
+        hasMore: (page + 1) * pageSize < totalCount
+      },
+      performance: {
+        executionTime: res.executionTime,
+        rowCount: res.rowCount
+      }
+    };
+
+    // Cache the result
+    setCache(cacheKey, response, CACHE_TTL.REPORTS);
+
+    // Return old format (array) for backward compatibility, new format if pagination requested
+    if (usePagination) {
+      r.sendPaginated(res.rows, response.pagination);
+    } else {
+      r.sendBackwardCompatible(res.rows);
+    }
   } catch (e) {
-    r.status(500).json({ error: e.message })
+    next(e);
   }
 })
 
@@ -35,7 +118,7 @@ router.post('/api/reports/saved', verifyToken, async (req, res) => {
   try {
     const { name, proc, params, chart, dataset_id, dataset_type, description, visualization_config, folder_id } = req.body || {}
 
-    if (!name) return res.status(400).json({ error: 'name is required' })
+    if (!name) throw new AppError('VALIDATION_ERROR', 'name is required');
 
     // Normalize visualization_config so it is stored as a single JSON string
     // Prevents double-stringify when frontend sends as string
@@ -63,20 +146,48 @@ router.post('/api/reports/saved', verifyToken, async (req, res) => {
       ]
     )
 
-    res.json(resDb.rows[0])
+    const newReport = resDb.rows[0];
+
+    // Audit: Log report creation
+    await logAudit({
+      eventType: 'CREATE',
+      entityType: 'report',
+      entityId: newReport.id,
+      description: `Created report: ${newReport.name}`,
+      changes: { after: newReport }
+    }, extractAuditContext(req));
+
+    res.sendSuccess(newReport);
   } catch (e) {
-    console.error(e)
-    res.status(500).json({ error: e.message })
+    logError(e, { endpoint: req.path }, 'Error in phase2b route')
+    next(e);
   }
 })
 
 router.delete('/api/reports/saved/:id', verifyToken, async (req, res) => {
   try {
     const { id } = req.params
+
+    // Get report before deletion for audit log
+    const reportRes = await query('SELECT * FROM reports WHERE id = @p1', [id])
+    const report = reportRes.rows[0];
+
     await query('DELETE FROM reports WHERE id = @p1', [id])
-    res.json({ ok: true })
+
+    // Audit: Log report deletion
+    if (report) {
+      await logAudit({
+        eventType: 'DELETE',
+        entityType: 'report',
+        entityId: parseInt(id),
+        description: `Deleted report: ${report.name}`,
+        changes: { before: report }
+      }, extractAuditContext(req));
+    }
+
+    res.sendSuccess({ ok: true });
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    next(e);
   }
 })
 
@@ -84,35 +195,106 @@ router.delete('/api/reports/saved/:id', verifyToken, async (req, res) => {
 // Dashboards
 //====================================================================
 
-router.get('/api/dashboards', verifyToken, async (_q, r) => {
+router.get('/api/dashboards', verifyToken, async (req, r, next) => {
   try {
-    const res = await query('SELECT * FROM dashboards ORDER BY created_at DESC')
-    r.json(res.rows)
-  } catch (e) { r.status(500).json({ error: e.message }) }
+    // Check if client requests pagination (backward compatibility)
+    const usePagination = req.query.page !== undefined || req.query.pageSize !== undefined;
+
+    // Parse pagination parameters
+    const page = parseInt(req.query.page) || 0;
+    const pageSize = parseInt(req.query.pageSize) || 50; // default 50 dashboards per page
+    const sortColumn = req.query.sortColumn || 'created_at';
+    const sortDirection = req.query.sortDirection || 'DESC';
+
+    const cacheKey = generateCacheKey('dashboards', { page, pageSize, sortColumn, sortDirection });
+
+    // Check cache first
+    const cached = getCache(cacheKey);
+    if (cached) {
+      // Return old format if not using pagination
+      return r.sendBackwardCompatible(usePagination ? cached : cached.data || cached);
+    }
+
+    // Build paginated query
+    const baseQuery = 'SELECT * FROM dashboards';
+    const paginatedQuery = buildPaginatedQuery(
+      baseQuery,
+      page,
+      pageSize,
+      sortColumn,
+      sortDirection
+    );
+
+    // Execute query with timeout and result limit
+    const res = await executeParameterizedQuery(
+      paginatedQuery.sql,
+      paginatedQuery.params,
+      {
+        timeout: QUERY_CONFIG.SHORT_TIMEOUT, // 10 seconds
+        maxRows: QUERY_CONFIG.LOOKUP_MAX_ROWS, // Max 100 dashboards
+        metrics: true
+      }
+    );
+
+    // Get total count for pagination metadata
+    const countQuery = buildCountQuery(baseQuery);
+    const countResult = await executeParameterizedQuery(
+      countQuery.sql,
+      countQuery.params,
+      { timeout: QUERY_CONFIG.SHORT_TIMEOUT, metrics: false }
+    );
+    const totalCount = countResult.rows[0]?.total || 0;
+
+    // Build response with pagination metadata
+    const response = {
+      data: res.rows,
+      pagination: {
+        page,
+        pageSize,
+        totalCount,
+        totalPages: Math.ceil(totalCount / pageSize),
+        hasMore: (page + 1) * pageSize < totalCount
+      },
+      performance: {
+        executionTime: res.executionTime,
+        rowCount: res.rowCount
+      }
+    };
+
+    // Cache the result
+    setCache(cacheKey, response, CACHE_TTL.DASHBOARDS);
+
+    // Return old format (array) for backward compatibility, new format if pagination requested
+    if (usePagination) {
+      r.sendPaginated(res.rows, response.pagination);
+    } else {
+      r.sendBackwardCompatible(res.rows);
+    }
+  } catch (e) { next(e); }
 })
 
 router.post('/api/dashboards', verifyToken, async (req, res) => {
   try {
     const { name } = req.body
-    if (!name) return res.status(400).json({ error: 'name required' })
+    if (!name) throw new AppError('VALIDATION_ERROR', 'name required');
     const resDb = await query('INSERT INTO dashboards (name, created_at) OUTPUT Inserted.* VALUES (@p1, GETDATE())', [name])
-    res.json(resDb.rows[0])
-  } catch (e) { r.status(500).json({ error: e.message }) }
+    res.sendSuccess(resDb.rows[0]);
+  } catch (e) { next(e); }
 })
 
 router.put('/api/dashboards/:id', verifyToken, async (req, res) => {
   try {
     const { id } = req.params; const { name } = req.body
     await query('UPDATE dashboards SET name = @p1 WHERE id = @p2', [name, id])
-    res.json({ id, name })
-  } catch (e) { r.status(500).json({ error: e.message }) }
+    res.sendSuccess({ id, name });
+  } catch (e) { next(e); }
 })
 
 router.delete('/api/dashboards/:id', verifyToken, async (req, res) => {
   try {
     await query('DELETE FROM dashboards WHERE id = @p1', [req.params.id])
-    res.json({ ok: true })
-  } catch (e) { r.status(500).json({ error: e.message }) }
+    res.sendSuccess({ ok: true });
+  } catch (e) { next(e); }
 })
 
 // Dashboard Widgets
@@ -126,8 +308,8 @@ router.get('/api/dashboards/:id/widgets', verifyToken, async (req, res) => {
       layout: typeof w.layout === 'string' ? JSON.parse(w.layout) : w.layout,
       added_at: w.added_at
     }))
-    res.json(widgets)
-  } catch (e) { r.status(500).json({ error: e.message }) }
+    res.sendSuccess(widgets);
+  } catch (e) { next(e); }
 })
 
 router.post('/api/dashboards/:id/widgets', verifyToken, async (req, res) => {
@@ -140,28 +322,28 @@ router.post('/api/dashboards/:id/widgets', verifyToken, async (req, res) => {
       [id, report_id, JSON.stringify(layout || { x: 0, y: 0, w: 6, h: 4 })]
     )
 
-    res.json({
+    res.sendSuccess({
       wid: resDb.rows[0].id,
       report_id,
       layout
-    })
-  } catch (e) { r.status(500).json({ error: e.message }) }
+    });
+  } catch (e) { next(e); }
 })
 
 router.delete('/api/dashboards/:id/widgets/:wid', verifyToken, async (req, res) => {
   try {
     await query('DELETE FROM dashboard_widgets WHERE id = @p1', [req.params.wid])
-    res.json({ ok: true })
-  } catch (e) { r.status(500).json({ error: e.message }) }
+    res.sendSuccess({ ok: true });
+  } catch (e) { next(e); }
 })
 
 //====================================================================
 // Dashboard Data Execution
 //====================================================================
-import { getCache, setCache, generateCacheKey } from './cache_service.mjs'
 import { substituteParameters } from './parameter_parser.mjs'
-import { buildPaginatedQuery, buildCountQuery, isSelectQuery } from './sql_utils.mjs'
-import { executeStoredProcedure, executeParameterizedQuery } from './db/safe_query_executor.mjs'
+import { generateDashboardCacheKey, generateReportCacheKey } from './cache_service.mjs'
+import { isSelectQuery } from './sql_utils.mjs'
+import { executeStoredProcedure } from './db/safe_query_executor.mjs'
 
 async function executeReport(reportConfig, paginationOptions = null) {
   // 1. Check if SQL Dataset or legacy 'proc'
@@ -211,7 +393,7 @@ async function executeReport(reportConfig, paginationOptions = null) {
           // Return immediately with results - no need to build SQL string
           return { rows: result.recordset || [], totalCount: (result.recordset || []).length }
         } catch (error) {
-          console.error('Stored procedure execution error:', error)
+          logError(error, { proc: report.proc }, 'Stored procedure execution error')
           throw error
         }
       }
@@ -304,6 +486,7 @@ async function executeWidget(widgetId, params = {}) {
 
   return {
     widgetId: w.id,
+    reportId: report.id,  // Add reportId for view tracking
     title: report.name,
     visualType: visualConfig.type || 'table',
     data: chartData,
@@ -315,25 +498,34 @@ router.get('/api/dashboards/:id/widgets/:wid/data', verifyToken, async (req, res
   try {
     const { wid } = req.params
     const result = await executeWidget(wid, req.query)
-    res.json(result)
+
+    // Record view for the report in this widget (non-blocking)
+    if (req.user?.id && result.reportId) {
+      recordView(req.user.id, result.reportId).catch(err => {
+        logger.warn('Failed to record view', { error: err.message, widgetId: wid });
+      });
+    }
+
+    res.sendSuccess(result);
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    next(e);
   }
 })
 
 router.get('/api/dashboards/:id/data', verifyToken, async (req, res) => {
   const { id } = req.params;
   const { fromDate, toDate, branch, gstin, refresh } = req.query
-  // Generate cache key properly with dashboard ID and query params
-  const cacheKey = `dash:${id}:${fromDate || ''}:${toDate || ''}:${branch || ''}:${gstin || ''}`
+
+  // Generate cache key using helper function
+  const cacheKey = generateDashboardCacheKey(id, { fromDate, toDate, branch, gstin })
 
   if (refresh !== 'true') {
-    const cached = getCache(cacheKey); if (cached) return res.json(cached)
+    const cached = getCache(cacheKey); if (cached) return res.sendSuccess(cached);
   }
 
   try {
     const dRes = await query('SELECT * FROM dashboards WHERE id = @p1', [id])
-    if (dRes.rows.length === 0) return res.status(404).json({ error: 'Not found' })
+    if (dRes.rows.length === 0) throw new AppError('NOT_FOUND', 'Report not found');
     const dashboard = dRes.rows[0]
 
     const wRes = await query('SELECT * FROM dashboard_widgets WHERE dashboard_id = @p1', [id])
@@ -348,17 +540,20 @@ router.get('/api/dashboards/:id/data', verifyToken, async (req, res) => {
     }))
 
     const result = { dashboardId: dashboard.id, name: dashboard.name, tiles }
-    setCache(cacheKey, result, 300)
-    res.json(result)
+
+    // Cache with proper TTL for dashboards
+    setCache(cacheKey, result, CACHE_TTL.DASHBOARDS)
+    res.sendSuccess(result);
 
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    next(e);
   }
 })
 
 // Direct Report Execution (Generic)
 //====================================================================
-router.post('/api/reports/:proc/run', verifyToken, reportLimiter, validateReportParams, async (req, res) => {
+router.post('/api/reports/legacy/:proc/run', verifyToken, reportLimiter, validateReportParams, async (req, res) => {
+  console.error('⚠️ PHASE2B HANDLER CAUGHT REQUEST');
   try {
     const { proc } = req.params
     const params = req.body || {}
@@ -383,16 +578,23 @@ router.post('/api/reports/:proc/run', verifyToken, reportLimiter, validateReport
     const paginationOptions = pageSize > 0 ? { page, pageSize, sortColumn, sortDirection } : null
     const result = await executeReport(reportConfig, paginationOptions)
 
+    // Record view if this is a saved report (non-blocking)
+    // Check if proc is a report ID or if we can extract report ID
+    if (req.user?.id && req.body.report_id) {
+      recordView(req.user.id, parseInt(req.body.report_id)).catch(err => {
+        logger.warn('Failed to record view', { error: err.message, proc });
+      });
+    }
+
     // Return paginated or legacy format
     if (paginationOptions) {
-      res.json(result)
+      res.sendSuccess(result);
     } else {
-      res.json({ rows: result.rows || result })
+      res.sendSuccess({ rows: result.rows || result });
     }
   } catch (e) {
-    console.error('Report execution error:', e)
-    console.error('Error stack:', e.stack)
-    res.status(500).json({ error: e.message })
+    logError(e, { reportName: req.params.reportName }, 'Report execution error')
+    next(e);
   }
 })
 
@@ -434,12 +636,10 @@ router.post('/api/reports/:proc/export', verifyToken, exportLimiter, validateRep
     }
 
     if (totalCount > maxRows) {
-      return res.status(400).json({
-        error: 'Export limit exceeded',
-        message: `Export limited to ${maxRows} rows for ${fmt?.toUpperCase()}. Your query has ${totalCount} rows. Please refine your filters.`,
+      throw new AppError('VALIDATION_ERROR', `Export limited to ${maxRows} rows for ${fmt?.toUpperCase()}. Your query has ${totalCount} rows. Please refine your filters.`, {
         rowCount: totalCount,
         limit: maxRows
-      })
+      });
     }
 
     // Import export utilities
@@ -463,11 +663,11 @@ router.post('/api/reports/:proc/export', verifyToken, exportLimiter, validateRep
       doc.pipe(res)
       doc.end()
     } else {
-      res.status(400).json({ error: 'Invalid format. Use fmt=csv, fmt=xlsx, or fmt=pdf' })
+      throw new AppError('VALIDATION_ERROR', 'Invalid format. Use fmt=csv, fmt=xlsx, or fmt=pdf');
     }
   } catch (e) {
-    console.error('Export error:', e)
-    res.status(500).json({ error: e.message })
+    logError(e, { reportName: req.params.reportName, format: req.params.format }, 'Export error')
+    next(e);
   }
 })
 

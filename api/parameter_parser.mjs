@@ -1,3 +1,4 @@
+import { logger, logError } from './logger.mjs';
 /**
  * Parameter Parser for Ad-hoc SQL
  * Detects @parameter tokens and infers types based on naming patterns
@@ -118,7 +119,7 @@ export function getAllParameterMatches(sql) {
  * @returns {string} - SQL with parameters replaced
  */
 export function substituteParameters(sql, paramValues) {
-    console.warn('⚠️ substituteParameters() is deprecated and insecure. Use executeParameterizedQuery() instead.')
+    logger.warn('⚠️ substituteParameters() is deprecated and insecure. Use executeParameterizedQuery() instead.')
     let result = sql
 
     for (const [paramName, value] of Object.entries(paramValues)) {

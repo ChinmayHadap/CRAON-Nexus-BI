@@ -51,6 +51,7 @@ export default function Login() {
                             placeholder="Enter your username"
                             required
                             autoFocus
+                            autoComplete="username"
                         />
                     </div>
 
@@ -63,6 +64,7 @@ export default function Login() {
                             onChange={(e) => setPassword(e.target.value)}
                             placeholder="Enter your password"
                             required
+                            autoComplete="current-password"
                         />
                     </div>
 
@@ -76,7 +78,7 @@ export default function Login() {
                 </form>
 
                 <div className="login-footer">
-                    <p>Default credentials: admin / admin123</p>
+                    <p>Default credentials: admin@craon.com / admin123</p>
                 </div>
             </div>
         </div>

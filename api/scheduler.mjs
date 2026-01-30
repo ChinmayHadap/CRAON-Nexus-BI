@@ -3,17 +3,19 @@ import { sendEmail, generateReportEmail } from './email_service.mjs'
 import { generatePDF } from './pdf_service.mjs'
 import { query } from './db/mssql_client.mjs'
 import { executeParameterizedQuery, executeStoredProcedure } from './db/safe_query_executor.mjs'
+import { logger, logError } from './logger.mjs'
+import { notifyScheduledJob } from '../../backend/services/notification_service.mjs';
 
 const activeJobs = new Map()
 
 export async function initScheduler() {
     // Default enabled unless explicitly disabled
     if (process.env.SCHEDULER_ENABLED === 'false') {
-        console.log('Scheduler is disabled')
+        logger.info('Scheduler is disabled')
         return
     }
 
-    console.log('Initializing Scheduler...')
+    logger.info('Initializing Scheduler...')
     try {
         const result = await query('SELECT * FROM scheduled_reports WHERE is_active = 1')
         const scheduledReports = result.rows || []
@@ -27,9 +29,9 @@ export async function initScheduler() {
             scheduleReportJob(job)
         })
 
-        console.log(`Scheduler started with ${activeJobs.size} active jobs`)
+        logger.info({ jobCount: activeJobs.size }, `Scheduler started with ${activeJobs.size} active jobs`)
     } catch (error) {
-        console.error('Failed to initialize scheduler:', error)
+        logError(error, {}, 'Failed to initialize scheduler')
     }
 }
 
@@ -43,12 +45,12 @@ export function scheduleReportJob(jobConfig) {
 
     try {
         if (!cron.validate(jobConfig.schedule)) {
-            console.error(`Invalid cron expression for job ${jobConfig.id}: ${jobConfig.schedule}`)
+            logger.error({ jobId: jobConfig.id, schedule: jobConfig.schedule }, `Invalid cron expression for job ${jobConfig.id}`)
             return
         }
 
         const task = cron.schedule(jobConfig.schedule, () => {
-            // Pass fresh config or fetch fresh? 
+            // Pass fresh config or fetch fresh?
             // Best to fetch fresh config in execution to avoid stale data?
             // But jobConfig has the ID.
             // Let's pass jobConfig, and executeScheduledReport will handle lookup if needed.
@@ -57,9 +59,9 @@ export function scheduleReportJob(jobConfig) {
         })
 
         activeJobs.set(jobConfig.id, task)
-        console.log(`Scheduled report ${jobConfig.id} (${jobConfig.schedule})`)
+        logger.info({ jobId: jobConfig.id, schedule: jobConfig.schedule }, `Scheduled report ${jobConfig.id}`)
     } catch (error) {
-        console.error(`Failed to schedule job ${jobConfig.id}:`, error)
+        logError(error, { jobId: jobConfig.id }, `Failed to schedule job ${jobConfig.id}`)
     }
 }
 
@@ -67,13 +69,13 @@ export function removeJob(jobId) {
     if (activeJobs.has(jobId)) {
         activeJobs.get(jobId).stop()
         activeJobs.delete(jobId)
-        console.log(`Removed job ${jobId}`)
+        logger.info({ jobId }, `Removed job ${jobId}`)
     }
 }
 
 async function executeScheduledReport(jobConfig) {
     const executionId = Date.now()
-    console.log(`Executing scheduled report ${jobConfig.report_id} (Job ${jobConfig.id})...`)
+    logger.info({ executionId, reportId: jobConfig.report_id, jobId: jobConfig.id }, `Executing scheduled report ${jobConfig.report_id}...`)
 
     try {
         // 1. Fetch Report Definition
@@ -99,14 +101,14 @@ async function executeScheduledReport(jobConfig) {
             }
 
             const datasetSql = dsRes.rows[0].sql_text
-            console.log('Running SQL for scheduler (safe):', datasetSql)
+            logger.debug({ datasetId: dsId, sql: datasetSql }, 'Running SQL for scheduler')
             const results = await executeParameterizedQuery(datasetSql, parameters)
             data = results.rows || []
         } else {
             // Legacy/SP logic
             // For now assume generic query if proc implies SQL or fail gracefully
-            console.warn('Stored Procedure execution not fully implemented in Scheduler for non-SQL datasets.')
-            // Potentially call executeReport from phase2b_routes? 
+            logger.warn({ datasetType: report.dataset_type }, 'Stored Procedure execution not fully implemented in Scheduler for non-SQL datasets')
+            // Potentially call executeReport from phase2b_routes?
             // Circular dependency risk.
             // Reuse logic:
             if (report.proc) {
@@ -117,7 +119,7 @@ async function executeScheduledReport(jobConfig) {
         }
 
         if (!data || data.length === 0) {
-            console.log(`No data found for report ${report.name}`)
+            logger.warn({ reportName: report.name }, `No data found for report ${report.name}`)
         }
 
         // 3. Generate Output
@@ -159,23 +161,49 @@ async function executeScheduledReport(jobConfig) {
 
         // 5. Log Success
         await logExecution(jobConfig.id, 'success', null, JSON.stringify(recipients))
-        console.log(`Scheduled report ${jobConfig.id} executed successfully.`)
+        logger.info({ jobId: jobConfig.id, recipients }, `Scheduled report ${jobConfig.id} executed successfully`)
+
+        // 6. Notify user of successful execution (non-blocking)
+        if (jobConfig.created_by) {
+            notifyScheduledJob(
+                jobConfig.created_by,
+                jobConfig.id,
+                jobConfig.subject || report.name,
+                'success',
+                `Report generated with ${data.length} rows`
+            ).catch(err => {
+                logger.warn('Failed to send success notification', { error: err.message, jobId: jobConfig.id });
+            });
+        }
 
     } catch (error) {
-        console.error(`Failed to execute scheduled report ${jobConfig.id}:`, error)
+        logError(error, { jobId: jobConfig.id }, `Failed to execute scheduled report ${jobConfig.id}`)
         await logExecution(jobConfig.id, 'failed', error.message, jobConfig.recipients)
+
+        // Notify user of failure (non-blocking)
+        if (jobConfig.created_by) {
+            notifyScheduledJob(
+                jobConfig.created_by,
+                jobConfig.id,
+                jobConfig.subject || 'Scheduled Report',
+                'failed',
+                error.message
+            ).catch(err => {
+                logger.warn('Failed to send failure notification', { error: err.message, jobId: jobConfig.id });
+            });
+        }
     }
 }
 
 async function logExecution(jobId, status, error, recipients) {
     try {
         await query(
-            `INSERT INTO report_executions (scheduled_report_id, status, error, recipients) 
+            `INSERT INTO report_executions (scheduled_report_id, status, error, recipients)
              VALUES (@p1, @p2, @p3, @p4)`,
             [jobId, status, error, typeof recipients === 'string' ? recipients : JSON.stringify(recipients)]
         )
     } catch (e) {
-        console.error('Failed to log execution:', e)
+        logError(e, { jobId, status }, 'Failed to log execution')
     }
 }
 
@@ -188,7 +216,7 @@ export async function runJobNow(jobId) {
             return true
         }
     } catch (e) {
-        console.error(e)
+        logError(e, { jobId }, 'Failed to run job immediately')
     }
     return false
 }

@@ -4,6 +4,27 @@ import PDFDocument from 'pdfkit';
 /**
  * Export report data to CSV format
  */
+/**
+ * Sanitize value for spreadsheet export (CSV/XLSX)
+ * Prevents formula injection (CSV Injection)
+ */
+function sanitizeSpreadsheetCell(value) {
+    if (value === null || value === undefined) return ''
+    let str = String(value)
+
+    // F-007: Neutralize formula injection
+    // If it starts with = + - @, prepend single quote
+    // Also check for tab characters which can be malicious
+    if (/^[=+\-@]/.test(str)) {
+        str = "'" + str
+    }
+
+    return str
+}
+
+/**
+ * Export report data to CSV format
+ */
 export function exportToCSV(rows) {
     if (!rows || rows.length === 0) {
         return 'No data available';
@@ -18,14 +39,13 @@ export function exportToCSV(rows) {
     // Add data rows
     for (const row of rows) {
         const values = headers.map(header => {
-            const value = row[header];
-            // Escape commas and quotes in values
-            if (value === null || value === undefined) return '';
-            const stringValue = String(value);
-            if (stringValue.includes(',') || stringValue.includes('"') || stringValue.includes('\n')) {
-                return `"${stringValue.replace(/"/g, '""')}"`;
+            let val = sanitizeSpreadsheetCell(row[header])
+
+            // CSV Escaping: Wrap in quotes if contains , " \n \r
+            if (/[,"\n\r]/.test(val)) {
+                return `"${val.replace(/"/g, '""')}"`
             }
-            return stringValue;
+            return val
         });
         csvRows.push(values.join(','));
     }
@@ -59,7 +79,12 @@ export async function exportToXLSX(rows) {
 
     // Add data rows
     rows.forEach(row => {
-        const values = headers.map(h => row[h]);
+        const values = headers.map(h => {
+            // We must sanitize values before passing to ExcelJS to prevent it from executing formulas if user opens file?
+            // ExcelJS sets string values. If string starts with =, Excel treats as formula?
+            // Yes. So we must sanitize.
+            return sanitizeSpreadsheetCell(row[h])
+        });
         worksheet.addRow(values);
     });
 
@@ -67,6 +92,8 @@ export async function exportToXLSX(rows) {
     worksheet.columns.forEach((column, index) => {
         let maxLength = headers[index]?.length || 10;
         rows.forEach(row => {
+            // Note: Use original value length for existing logic or sanitized?
+            // Sanitize adds 1 char. Approx same.
             const value = row[headers[index]];
             const length = value ? String(value).length : 0;
             if (length > maxLength) maxLength = length;

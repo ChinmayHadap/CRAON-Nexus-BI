@@ -30,7 +30,7 @@ export default function ScheduledReports() {
             })
             if (!res.ok) throw new Error('Failed to fetch schedules')
             const data = await res.json()
-            setSchedules(data)
+            setSchedules(data.data || data)
             setLoading(false)
         } catch (err) {
             setError(err.message)
@@ -45,7 +45,7 @@ export default function ScheduledReports() {
             })
             if (!res.ok) throw new Error('Failed to fetch reports')
             const data = await res.json()
-            setReports(data)
+            setReports(data.data || data)
         } catch (err) {
             console.error(err)
         }

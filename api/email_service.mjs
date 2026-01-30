@@ -1,3 +1,4 @@
+import { logger, logError } from './logger.mjs';
 import nodemailer from 'nodemailer'
 
 const SMTP_CONFIG = {
@@ -37,10 +38,10 @@ export async function sendEmail(to, subject, html, attachments = []) {
         }
 
         const info = await transport.sendMail(mailOptions)
-        console.log('Email sent:', info.messageId)
+        logger.info({ messageId: info.messageId, recipients: to }, 'Email sent successfully')
         return { success: true, messageId: info.messageId }
     } catch (error) {
-        console.error('Email send error:', error)
+        logError(error, { recipients: to, subject }, 'Email send error')
         return { success: false, error: error.message }
     }
 }
