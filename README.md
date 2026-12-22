@@ -6,6 +6,16 @@ A modern business intelligence reporting application featuring ad-hoc SQL datase
 
 ---
 
+## Status (22 December 2026)
+
+This repository is a snapshot of version 4.5.0 (Phase 2B), committed on 7 January 2026. It has not been updated since.
+
+What is left to do here:
+
+- **Phase 3 is not built in this repository.** The planned items are listed under "Phase 3 (Planned)" below: ad-hoc SQL datasets, a report builder wizard, live dashboard tiles, folders, more chart types and field formatting.
+- **No automatic build or test run** is set up; the health checks below are run by hand.
+- The repository has one commit, so it carries no change history.
+
 ## 🚀 Quick Start
 
 ### Prerequisites
